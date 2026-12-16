@@ -7,6 +7,7 @@ import test from "node:test";
 import { analyzeCommits } from "@semantic-release/commit-analyzer";
 import changelog from "@semantic-release/changelog";
 import gitPlugin from "@semantic-release/git";
+import { load } from "js-yaml";
 import { canRelease } from "./release.mjs";
 import version from "./version.cjs";
 
@@ -20,6 +21,16 @@ const env = {
   GITHUB_SHA: "a".repeat(40),
   RELEASE_TESTED_SHA: "a".repeat(40),
 };
+
+test("only the release caller maps the public App key", () => {
+  const ci = load(readFileSync(".github/workflows/ci.yml", "utf8")).jobs.tests;
+  const release = load(readFileSync(".github/workflows/release.yml", "utf8")).jobs.release;
+  assert.equal(ci.secrets, undefined);
+  assert.deepEqual(release.secrets, {
+    HF_PUBLIC_RELEASE_APP_PRIVATE_KEY: "${{ secrets.HF_PUBLIC_RELEASE_APP_PRIVATE_KEY }}",
+  });
+  assert.equal(release.uses.split("@")[1], ci.uses.split("@")[1]);
+});
 
 test("only the tested main commit in this repository can publish", () => {
   for (const change of [
