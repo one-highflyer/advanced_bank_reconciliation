@@ -1,5 +1,7 @@
 {
   "branches": ["main"],
+  "repositoryUrl": "https://github.com/one-highflyer/advanced_bank_reconciliation.git",
+  "tagFormat": "v${version}",
   "plugins": [
     ["@semantic-release/commit-analyzer", {
       "preset": "angular",
@@ -14,13 +16,15 @@
     ["@semantic-release/changelog", {
       "changelogFile": "CHANGELOG.md"
     }],
-    ["@semantic-release/exec", {
-      "prepareCmd": "sed -i 's/__version__ = \".*\"/__version__ = \"${nextRelease.version}\"/' advanced_bank_reconciliation/__init__.py"
-    }],
+    "./.github/release-tools/version.cjs",
     ["@semantic-release/git", {
       "assets": ["CHANGELOG.md", "advanced_bank_reconciliation/__init__.py"],
       "message": "chore(release): ${nextRelease.version}\n\n${nextRelease.notes}"
     }],
-    "@semantic-release/github"
+    ["@semantic-release/github", {
+      "successCommentCondition": false,
+      "failCommentCondition": false,
+      "releasedLabels": false
+    }]
   ]
 }

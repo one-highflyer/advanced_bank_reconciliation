@@ -1,0 +1,118 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { analyzeCommits } from "@semantic-release/commit-analyzer";
+import changelog from "@semantic-release/changelog";
+import gitPlugin from "@semantic-release/git";
+import { canRelease } from "./release.mjs";
+import version from "./version.cjs";
+
+const config = JSON.parse(readFileSync(".releaserc", "utf8"));
+const options = (name) => config.plugins.find((plugin) => plugin[0] === name)[1];
+const versionFile = "advanced_bank_reconciliation/__init__.py";
+const logger = { log() {} };
+const env = {
+  GITHUB_REPOSITORY: "one-highflyer/advanced_bank_reconciliation",
+  GITHUB_REF: "refs/heads/main",
+  GITHUB_SHA: "a".repeat(40),
+  RELEASE_TESTED_SHA: "a".repeat(40),
+};
+
+test("only the tested main commit in this repository can publish", () => {
+  for (const change of [
+    { GITHUB_REPOSITORY: "fork/advanced_bank_reconciliation" },
+    { GITHUB_REF: "refs/heads/topic" },
+    { GITHUB_SHA: "" },
+    { RELEASE_TESTED_SHA: "" },
+    { RELEASE_TESTED_SHA: "b".repeat(40) },
+  ]) {
+    assert.throws(() => canRelease({ ...env, ...change }, assert.fail), /verified main/);
+  }
+  const commands = {
+    branch: "main",
+    status: "",
+    "rev-parse": env.GITHUB_SHA,
+    "ls-remote": env.GITHUB_SHA + "\trefs/heads/main",
+  };
+  const check = (changes) => canRelease(env, (cmd) => ({ ...commands, ...changes })[cmd]);
+  assert.equal(check({}), true);
+  assert.equal(check({ "ls-remote": "b".repeat(40) }), false);
+  assert.equal(check({ "rev-parse": "b".repeat(40) }), false);
+  assert.throws(() => check({ branch: "other" }), /clean checkout/);
+  assert.throws(() => check({ status: " M CHANGELOG.md" }), /clean checkout/);
+});
+
+test("GitHub releases need no issue, pull request or npm write access", async () => {
+  assert.equal(config.repositoryUrl, `https://github.com/${env.GITHUB_REPOSITORY}.git`);
+  assert.deepEqual(config.branches, ["main"]);
+  assert.equal(config.tagFormat, "v${version}");
+  assert.deepEqual(options("@semantic-release/github"), {
+    successCommentCondition: false,
+    failCommentCondition: false,
+    releasedLabels: false,
+  });
+  await assert.rejects(import("@semantic-release/npm"), /npm publisher is disabled/);
+});
+
+test("CI changes do not alter the release from earlier commits", async () => {
+  const analyze = (...messages) => analyzeCommits(options("@semantic-release/commit-analyzer"), {
+    cwd: process.cwd(),
+    commits: messages.map((message) => ({ message })),
+    logger,
+  });
+  const ci = "ci: change release automation";
+  assert.equal(await analyze(ci), null);
+  assert.equal(await analyze(ci, "fix(bank-rec): correct a balance"), "patch");
+  assert.equal(await analyze("feat: add a report"), "minor");
+  assert.equal(await analyze("refactor: simplify a helper"), "patch");
+});
+
+test("release preparation commits only the version and changelog to a local remote", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "abr-release-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, "checkout");
+  const remote = join(root, "remote.git");
+  const gitEnv = {
+    ...process.env,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_ALLOW_PROTOCOL: "file",
+  };
+  const git = (...args) => execFileSync("git", args, {
+    cwd, env: gitEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  mkdirSync(join(cwd, "advanced_bank_reconciliation"), { recursive: true });
+  git("init", "--initial-branch=main");
+  git("init", "--bare", "--initial-branch=main", remote);
+  git("config", "user.name", "Test Bot");
+  git("config", "user.email", "test@example.invalid");
+  git("remote", "add", "origin", remote);
+  writeFileSync(join(cwd, versionFile), '__version__ = "1.0.0"\n');
+  writeFileSync(join(cwd, "CHANGELOG.md"), "Previous release.\n");
+  git("add", ".");
+  git("commit", "-m", "chore: initial release");
+  git("push", "origin", "main");
+  const head = git("rev-parse", "HEAD");
+  assert.ok(canRelease({ ...env, GITHUB_SHA: head, RELEASE_TESTED_SHA: head }, git));
+  const ctx = {
+    cwd, logger, env: gitEnv,
+    options: { repositoryUrl: remote },
+    branch: { name: "main" },
+    lastRelease: { version: "1.0.0" },
+    nextRelease: { version: "1.0.1", notes: "Bug fix.", gitTag: "v1.0.1" },
+  };
+  assert.throws(() => version.prepare({}, { ...ctx, lastRelease: { version: "1.1.0" } }), /last release/);
+  assert.throws(() => version.prepare({}, { ...ctx, nextRelease: { version: "1.0.1-rc" } }), /stable/);
+  await changelog.prepare(options("@semantic-release/changelog"), ctx);
+  version.prepare({}, ctx);
+  writeFileSync(join(cwd, "unrelated.txt"), "Unrelated change\n");
+  await gitPlugin.prepare(options("@semantic-release/git"), ctx);
+  assert.equal(git("diff", "--name-only", head, "HEAD"), "CHANGELOG.md\n" + versionFile);
+  assert.equal(git("show", "HEAD:" + versionFile), '__version__ = "1.0.1"');
+  assert.equal(git("show", "HEAD:CHANGELOG.md"), "Bug fix.\n\nPrevious release.");
+  assert.equal(git("log", "-1", "--format=%s"), "chore(release): 1.0.1");
+  assert.equal(git("ls-remote", "origin", "refs/heads/main").split(/\s+/)[0], git("rev-parse", "HEAD"));
+});
