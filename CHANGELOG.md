@@ -1,3 +1,10 @@
+## [1.11.1](https://github.com/one-highflyer/advanced_bank_reconciliation/compare/v1.11.0...v1.11.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **bank-rec:** exclude uncleared vouchers from the ERP cleared balance ([b1440b0](https://github.com/one-highflyer/advanced_bank_reconciliation/commit/b1440b06fea2e81addfc68af44ee69b64994f789))
+
 # [1.11.0](https://github.com/one-highflyer/advanced_bank_reconciliation/compare/v1.10.1...v1.11.0) (2026-11-05)
 
 
