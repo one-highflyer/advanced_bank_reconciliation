@@ -192,6 +192,10 @@ class TestBankRecPhaseOneAPI(FrappeTestCase):
 				self.bank_transaction_b.name,
 			)
 
+	def test_statement_summary_rejects_unpermitted_company(self):
+		with self.set_user(self.accounts_user):
+			self.assertRaises(frappe.PermissionError, get_statement_summary, self.bank_account_b)
+
 	def test_statement_summary_does_not_return_difference_without_statement_balance(self):
 		with self.set_user(self.accounts_user):
 			summary = get_statement_summary(self.bank_account_a)
@@ -1298,6 +1302,21 @@ class TestBankRecPhaseFiveAPI(FrappeTestCase):
 		journal_entry.insert()
 		journal_entry.submit()
 		return journal_entry
+
+	def test_cleared_balance_excludes_outstanding_journal_entry_until_clearance_date(self):
+		def cleared_balance(to_date=None):
+			return get_statement_summary(self.bank_account, to_date=to_date)["cleared_balance"]
+
+		today = nowdate()
+		tomorrow = add_days(today, 1)
+		today_before = cleared_balance(today)
+		tomorrow_before = cleared_balance(tomorrow)
+		journal_entry = self._submitted_bank_journal_entry(amount=100)
+
+		self.assertAlmostEqual(cleared_balance(), today_before)
+		journal_entry.db_set("clearance_date", tomorrow)
+		self.assertAlmostEqual(cleared_balance(today), today_before)
+		self.assertAlmostEqual(cleared_balance(tomorrow), tomorrow_before - 100)
 
 	def test_matched_transactions_list_reconciled_rows(self):
 		bank_transaction, _journal_entry = self._matched_journal_entry_fixture()
