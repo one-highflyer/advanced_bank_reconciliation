@@ -9,14 +9,12 @@ from advanced_bank_reconciliation.api.permission import (
 )
 from advanced_bank_reconciliation.utils.logger import get_logger
 from erpnext import get_default_cost_center
+from erpnext.accounts.doctype.bank_reconciliation_tool.bank_reconciliation_tool import (
+	get_account_balance as get_erpnext_account_balance,
+)
 from erpnext.accounts.doctype.bank_transaction.bank_transaction import (
 	get_total_allocated_amount,
 )
-from erpnext.accounts.report.bank_reconciliation_statement.bank_reconciliation_statement import (
-	get_amounts_not_reflected_in_system,
-	get_entries,
-)
-from erpnext.accounts.utils import get_balance_on
 from erpnext.setup.utils import get_exchange_rate
 from frappe import _
 from frappe.model.document import Document
@@ -306,26 +304,9 @@ def get_reconciled_bank_transactions(bank_account, from_date=None, to_date=None)
 	return transactions
 
 @frappe.whitelist()
-def get_account_balance(bank_account, till_date):
-	# returns account balance till the specified date
-	account = frappe.db.get_value("Bank Account", bank_account, "account")
-	filters = frappe._dict({"account": account, "report_date": till_date, "include_pos_transactions": 1})
-	data = get_entries(filters)
-
-	balance_as_per_system = get_balance_on(filters["account"], filters["report_date"])
-
-	total_debit, total_credit = 0.0, 0.0
-	for d in data:
-		total_debit += flt(d.debit)
-		total_credit += flt(d.credit)
-
-	amounts_not_reflected_in_system = get_amounts_not_reflected_in_system(filters)
-
-	bank_bal = (
-		flt(balance_as_per_system) - flt(total_debit) + flt(total_credit) + amounts_not_reflected_in_system
-	)
-
-	return bank_bal
+def get_account_balance(bank_account: str, till_date):
+	bank = frappe.get_cached_doc("Bank Account", bank_account)
+	return get_erpnext_account_balance(bank.name, till_date, bank.company)
 
 
 @frappe.whitelist()

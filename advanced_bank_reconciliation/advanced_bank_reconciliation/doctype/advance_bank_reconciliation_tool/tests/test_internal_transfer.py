@@ -22,6 +22,7 @@ from advanced_bank_reconciliation.advanced_bank_reconciliation.doctype.advance_b
 from advanced_bank_reconciliation.advanced_bank_reconciliation.overrides.bank_transaction import (
     get_voucher_allocation_amount,
 )
+from advanced_bank_reconciliation.api.bank_rec import get_statement_summary
 from advanced_bank_reconciliation.api.matching import get_match_candidates, submit_match
 
 from .fixtures import (
@@ -354,6 +355,11 @@ class TestInternalTransferMatching(FrappeTestCase):
         self.assertEqual(payment_entry.clearance_date, source_transaction.date)
 
     def test_reconciliation_uses_ledger_amount_and_clears_after_both_sides(self):
+        def cleared_balance(bank_account):
+            return get_statement_summary(bank_account)["cleared_balance"]
+
+        source_opening = cleared_balance(self.source_bank_account)
+        target_opening = cleared_balance(self.target_bank_account)
         payment_entry = self._create_internal_transfer()
         source_transaction = self._create_bank_transaction(
             self.source_bank_account, withdrawal=100
@@ -383,6 +389,8 @@ class TestInternalTransferMatching(FrappeTestCase):
         self.assertAlmostEqual(flt(source_transaction.unallocated_amount), 0, places=2)
         self.assertGreaterEqual(flt(source_transaction.unallocated_amount), 0)
         self.assertFalse(payment_entry.clearance_date)
+        self.assertAlmostEqual(cleared_balance(self.source_bank_account), source_opening)
+        self.assertAlmostEqual(cleared_balance(self.target_bank_account), target_opening)
 
         reconcile_vouchers(
             target_transaction.name,
@@ -405,6 +413,8 @@ class TestInternalTransferMatching(FrappeTestCase):
         self.assertAlmostEqual(flt(target_transaction.unallocated_amount), 0, places=2)
         self.assertGreaterEqual(flt(target_transaction.unallocated_amount), 0)
         self.assertEqual(payment_entry.clearance_date, target_transaction.date)
+        self.assertAlmostEqual(cleared_balance(self.source_bank_account), source_opening - 100)
+        self.assertAlmostEqual(cleared_balance(self.target_bank_account), target_opening + 90)
 
     def _api_candidate(self, transaction, payment_entry):
         result = get_match_candidates(
