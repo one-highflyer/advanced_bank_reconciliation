@@ -31,7 +31,7 @@ jobs:
 
   tests:
     if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release):')
-    uses: one-highflyer/highflyer-github-actions/.github/workflows/frappe-ci.yml@911b22ac69af1f93a6822ef94412b01829e04fa1
+    uses: one-highflyer/highflyer-github-actions/.github/workflows/frappe-ci.yml@cecea3a1fef9db8f6a276a22c544ce4c67d97cb7
     with:
       app: advanced_bank_reconciliation
       frappe-version: v15.119.1

@@ -11,7 +11,8 @@ release workflow checks the latest push CI result and the current commit on
    for this repository alone.
 2. Restrict the `release` environment to the `main` branch. Set the environment
    variable `HF_PUBLIC_RELEASE_APP_CLIENT_ID` and the environment secret
-   `HF_PUBLIC_RELEASE_APP_PRIVATE_KEY`. Do not pass secrets from the caller.
+   `HF_PUBLIC_RELEASE_APP_PRIVATE_KEY`. Pass only this secret by the same
+   name in the release workflow. Keep CI free of release credentials.
 3. Limit the App's bypass to the pull request ruleset. Keep force pushes and
    branch deletion blocked in a separate ruleset.
 4. Review changes to workflows, release tools and `.releaserc`. Pin both
