@@ -1,0 +1,7 @@
+{
+  "name": "no-npm-publish",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Prevent the unused npm publisher and its bundled CLI from being installed for GitHub releases.",
+  "main": "index.cjs"
+}

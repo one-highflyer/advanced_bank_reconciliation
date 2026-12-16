@@ -1,38 +1,18 @@
 name: Release
 
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: write
-  issues: write
-  pull-requests: write
+  contents: read
+  actions: read
 
 jobs:
   release:
-    runs-on: ubuntu-latest
-    if: "!contains(github.event.head_commit.message, 'chore(release):')"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          token: ${{ secrets.RELEASE_TOKEN }}
-          persist-credentials: false
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-
-      - name: Install semantic-release
-        run: |
-          npm install -g semantic-release \
-            @semantic-release/changelog \
-            @semantic-release/git \
-            @semantic-release/exec
-
-      - name: Run semantic-release
-        env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-        run: npx semantic-release
+    uses: one-highflyer/highflyer-github-actions/.github/workflows/semantic-release.yml@911b22ac69af1f93a6822ef94412b01829e04fa1
+    with:
+      baseline: v1.*

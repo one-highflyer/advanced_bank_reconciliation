@@ -1,0 +1,21 @@
+{
+  "name": "abr-release-tools",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "cd ../.. && node --test .github/release-tools/*.test.mjs",
+    "release": "cd ../.. && node .github/release-tools/release.mjs"
+  },
+  "engines": {
+    "node": ">=24.10.0"
+  },
+  "devDependencies": {
+    "@semantic-release/changelog": "6.0.3",
+    "@semantic-release/git": "10.0.1",
+    "semantic-release": "25.0.9",
+    "@semantic-release/npm": "file:./no-npm-publish"
+  },
+  "overrides": {
+    "@semantic-release/npm": "$@semantic-release/npm"
+  }
+}

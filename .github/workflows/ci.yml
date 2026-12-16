@@ -2,134 +2,37 @@ name: CI
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
-    branches:
-      - main
+    branches: [main]
 
-env:
-  FRAPPE_VERSION: v15.119.1
-  ERPNEXT_VERSION: v15.120.0
-  CI: "Yes"
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}-${{ github.event.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
-  tests:
+  release-tools:
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release):')
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    if: "!contains(github.event.head_commit.message, 'chore(release):')"
-    name: Server
-
-    services:
-      redis-cache:
-        image: redis:alpine
-        ports:
-          - 13000:6379
-        options: --health-cmd="redis-cli ping" --health-interval=5s --health-timeout=2s --health-retries=3
-      redis-queue:
-        image: redis:alpine
-        ports:
-          - 11000:6379
-        options: --health-cmd="redis-cli ping" --health-interval=5s --health-timeout=2s --health-retries=3
-      mariadb:
-        image: mariadb:11.8
-        env:
-          MYSQL_ROOT_PASSWORD: root
-        ports:
-          - 3306:3306
-        options: --health-cmd="mariadb-admin ping" --health-interval=5s --health-timeout=2s --health-retries=3
-
+    timeout-minutes: 5
     steps:
-      - name: Clone
-        uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          python-version: "3.12"
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: 20
-          check-latest: true
+          node-version: "24"
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --prefix .github/release-tools
+      - run: npm test --prefix .github/release-tools
 
-      - name: Cache pip
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('**/*requirements.txt', '**/pyproject.toml', '**/setup.py', '**/setup.cfg') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-
-            ${{ runner.os }}-
-
-      - name: Get yarn cache directory path
-        id: yarn-cache-dir-path
-        run: 'echo "dir=$(yarn cache dir)" >> $GITHUB_OUTPUT'
-
-      - uses: actions/cache@v4
-        id: yarn-cache
-        with:
-          path: ${{ steps.yarn-cache-dir-path.outputs.dir }}
-          key: ${{ runner.os }}-yarn-${{ hashFiles('**/yarn.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-yarn-
-
-      - name: Install MariaDB Client
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq mariadb-client
-
-      - name: Setup
-        run: |
-          pip install frappe-bench
-          bench init --skip-redis-config-generation --skip-assets --python "$(which python)" --frappe-branch "$FRAPPE_VERSION" ${{ github.workspace }}/../frappe-bench
-          mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "SET GLOBAL character_set_server = 'utf8mb4'"
-          mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "SET GLOBAL collation_server = 'utf8mb4_unicode_ci'"
-
-      - name: Get ERPNext
-        working-directory: ${{ github.workspace }}/../frappe-bench
-        run: |
-          bench get-app erpnext --branch "$ERPNEXT_VERSION"
-
-      - name: Get app
-        working-directory: ${{ github.workspace }}/../frappe-bench
-        run: |
-          bench get-app advanced_bank_reconciliation $GITHUB_WORKSPACE
-
-      - name: Setup requirements
-        working-directory: ${{ github.workspace }}/../frappe-bench
-        run: |
-          bench setup requirements --dev
-
-      - name: Create test site
-        working-directory: ${{ github.workspace }}/../frappe-bench
-        run: |
-          bench new-site --db-root-password root --admin-password admin test_site
-
-      - name: Install ERPNext
-        working-directory: ${{ github.workspace }}/../frappe-bench
-        run: |
-          bench --site test_site install-app erpnext
-
-      - name: Install app
-        working-directory: ${{ github.workspace }}/../frappe-bench
-        run: |
-          bench --site test_site install-app advanced_bank_reconciliation
-
-      - name: Build app assets
-        working-directory: ${{ github.workspace }}/../frappe-bench
-        run: |
-          bench build --app advanced_bank_reconciliation
-
-      - name: Run Tests
-        working-directory: ${{ github.workspace }}/../frappe-bench
-        run: |
-          bench --site test_site set-config allow_tests true
-          bench --site test_site run-tests --app advanced_bank_reconciliation
-        env:
-          TYPE: server
+  tests:
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release):')
+    uses: one-highflyer/highflyer-github-actions/.github/workflows/frappe-ci.yml@911b22ac69af1f93a6822ef94412b01829e04fa1
+    with:
+      app: advanced_bank_reconciliation
+      frappe-version: v15.119.1
+      erpnext-version: v15.120.0
