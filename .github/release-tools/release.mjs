@@ -21,11 +21,50 @@ export function canRelease(env, run = git) {
   return head === env.RELEASE_TESTED_SHA && head === remote;
 }
 
+// A semantic major bump from 1.x would produce 2.0.0. Publish the reviewed
+// 15.0.0 version and notes once, then let semantic-release use that tag.
+export function releasePlan(env, run = git) {
+  if (!canRelease(env, run)) {
+    return { action: "skip", reason: "Main changed after CI. Waiting for the next successful run." };
+  }
+
+  const tag = "v15.0.0";
+  const versionFile = "advanced_bank_reconciliation/__init__.py";
+  if (!run("tag", "--list", tag)) {
+    if (run("tag", "--list", "v15.*") ||
+        run("describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", "HEAD") !== "v1.11.1" ||
+        run("show", "HEAD:" + versionFile) !== '__version__ = "15.0.0"') {
+      throw new Error("Expected version 15.0.0 after v1.11.1.");
+    }
+    const [entry] = run("show", "HEAD:CHANGELOG.md").split(/\n#{1,2} /, 1);
+    if (!entry.startsWith("## [15.0.0](") || !entry.includes("\n\n")) {
+      throw new Error("Expected release notes for 15.0.0.");
+    }
+    return {
+      action: "initial",
+      args: ["release", "create", tag, "--repo", env.GITHUB_REPOSITORY,
+        "--target", env.RELEASE_TESTED_SHA, "--title", tag, "--notes", entry.trim()],
+    };
+  }
+
+  run("merge-base", "--is-ancestor", tag, "HEAD");
+  if (run("show", tag + ":" + versionFile) !== '__version__ = "15.0.0"') {
+    throw new Error("The v15.0.0 tag does not contain version 15.0.0.");
+  }
+  if (run("rev-parse", tag + "^{commit}") === env.RELEASE_TESTED_SHA) {
+    return { action: "skip", reason: "The tested commit already has the v15.0.0 tag." };
+  }
+  return { action: "semantic" };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  if (canRelease(process.env)) {
+  const plan = releasePlan(process.env);
+  if (plan.action === "initial") {
+    execFileSync("gh", plan.args, { stdio: "inherit" });
+  } else if (plan.action === "semantic") {
     const { default: semanticRelease } = await import("semantic-release");
     await semanticRelease();
   } else {
-    console.log("Main changed after CI. Waiting for the next successful run.");
+    console.log(plan.reason);
   }
 }

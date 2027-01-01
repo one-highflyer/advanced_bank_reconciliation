@@ -38,28 +38,29 @@ frappe.ui.form.on('Bank Statement Importer', {
 	bank_account(frm) {
 		const wrapper = frm.get_field("last_transaction_html").$wrapper;
 		wrapper.empty();
-		if (!frm.doc.bank_account) {
+		frm.trigger("reset");
+		if (!frm.doc.bank_account || !frappe.model.can_read("Bank Transaction")) {
 			return;
 		}
 
+		const bank_account = frm.doc.bank_account;
 		frm.call({
 			method: "get_last_transaction",
-			args: { bank_account: frm.doc.bank_account },
+			args: { bank_account },
 			callback: function (data) {
+				if (frm.doc.bank_account !== bank_account) return;
 				const last_transaction = data.message;
 				let html = "";
 				if (last_transaction) {
 					const amount = last_transaction.deposit || last_transaction.withdrawal;
 					const transactionType = last_transaction.deposit ? __("Deposit") : __("Withdrawal");
-					html = `<div class="text-danger py-2">Last Transaction: ${format_currency(amount)} ${transactionType} on ${last_transaction.date}</div>`;
+					html = `<div class="text-danger py-2">Last Transaction: ${format_currency(amount, last_transaction.currency)} ${transactionType} on ${last_transaction.date}</div>`;
 				} else {
 					html = `<div class="py-2">${__("No previous transactions found")}</div>`;
 				}
 				wrapper.append(html);
 			}
 		});
-		frm.set_value("import_file", '');
-		frm.save()
 	},
 	upload_statement(frm) {
 		if (!frm.doc.import_file) {
@@ -71,15 +72,24 @@ frappe.ui.form.on('Bank Statement Importer', {
 			return;
 		}
 
+		const { import_file, bank_account } = frm.doc;
 		frm.call({
 			method: "form_start_import",
 			args: {
-				data_import: frm.doc.import_file,
-				bank_account: frm.doc.bank_account
+				data_import: import_file,
+				bank_account
 			},
 			btn: frm.page.btn_primary,
 			freeze: true,
 			callback: function (data) {
+				if (frm.doc.bank_account !== bank_account || frm.doc.import_file !== import_file) return;
+				const can_save_mapping = Boolean(data.message?.can_save_mapping);
+				frm.toggle_display("save_mapping_for_future_use", can_save_mapping);
+				if (!can_save_mapping) frm.doc.save_mapping_for_future_use = 0;
+				tbl = [];
+				frm.doc.fields_mapped = false;
+				frm.refresh_field("fields_mapped");
+				frm.get_field("import_preview").$wrapper.empty();
 				frm.doc.data_fetched = true;
 				frm.refresh_field("data_fetched");
 				const options = data?.message?.header?.join('\n') ?? "";
@@ -242,6 +252,7 @@ frappe.ui.form.on('Bank Statement Importer', {
 	},
 
 	map_fields(frm) {
+		const { import_file, bank_account } = frm.doc;
 		frm.call({
 			method: "map_fields",
 			args: {
@@ -252,6 +263,7 @@ frappe.ui.form.on('Bank Statement Importer', {
 			freeze: true,
 			btn: frm.page.btn_primary,
 			callback: function (data) {
+				if (frm.doc.bank_account !== bank_account || frm.doc.import_file !== import_file) return;
 				frm.doc.fields_mapped = true;
 				frm.refresh_field("fields_mapped");
 				tbl = data.message;
@@ -261,7 +273,9 @@ frappe.ui.form.on('Bank Statement Importer', {
 				for (let i = 0; i < data_len; i++) {
 					const row = data.message[i];
 					if (i > 0) {
-						rows.push(row);
+						rows.push(row.map(value =>
+							typeof value === "string" ? frappe.utils.escape_html(value) : value
+						));
 						if (row.length > 7 && row[7] == 1) {
 							duplicates += 1;
 						}
@@ -339,7 +353,7 @@ frappe.ui.form.on('Bank Statement Importer', {
 					frappe.msgprint({
 						title: __('Warning'),
 						indicator: 'yellow',
-						message: __(`Duplicate records(${duplicates}) found. Please check and confirm the records prior to submission.`)
+						message: __("Review {0} possible duplicate rows before importing.", [duplicates])
 					});
 				}
 			}
@@ -351,10 +365,24 @@ frappe.ui.form.on('Bank Statement Importer', {
 	},
 
 	import_data(frm) {
-		frm.call({
+		const confirmed = [];
+		tbl.slice(1).forEach((row, index) => {
+			if (row[7] === 1) confirmed.push(index);
+		});
+		if (confirmed.length) {
+			return frappe.confirm(
+				__("Import all rows, including {0} possible duplicates?", [confirmed.length]),
+				() => frm.events.publish_statement(frm, confirmed)
+			);
+		}
+		return frm.events.publish_statement(frm, []);
+	},
+	publish_statement(frm, confirmed) {
+		return frm.call({
 			method: "publish_records",
 			args: {
 				data_import: tbl,
+				confirmed_duplicate_rows: confirmed,
 				importer_data: {
 					bank_account: frm.doc.bank_account,
 					save_mapping_for_future_use: frm.doc.save_mapping_for_future_use,
@@ -380,7 +408,7 @@ frappe.ui.form.on('Bank Statement Importer', {
 						indicator: 'green',
 						message: __('Bank statement uploaded successfully')
 					});
-					frm.trigger("reset");
+					frm.trigger("bank_account");
 				} else {
 					frappe.msgprint({
 						title: __('Error'),
@@ -395,13 +423,20 @@ frappe.ui.form.on('Bank Statement Importer', {
 			}
 		});
 	},
-	reset(frm) {
+	import_file(frm) {
+		data_headers = [];
+		data_body = [];
+		tbl = [];
 		frm.doc.data_fetched = false;
 		frm.doc.fields_mapped = false;
-		frm.set_value("import_file", '');
 		frm.refresh_field("data_fetched");
 		frm.refresh_field("fields_mapped");
 		frm.get_field("import_preview").$wrapper.empty();
+	},
+	reset(frm) {
+		frm.doc.import_file = "";
+		frm.refresh_field("import_file");
+		frm.events.import_file(frm);
 	},
 
 	same_amount_field(frm) {

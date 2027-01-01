@@ -37,7 +37,7 @@ class TestLegacyPartyCompanyEnforcement(FrappeTestCase):
 		transaction.save = Mock()
 
 		with (
-			patch(f"{MODULE}.frappe.get_doc", return_value=transaction),
+			patch(f"{MODULE}.assert_bank_transaction_access", return_value=transaction),
 			patch(f"{MODULE}.assert_company_access"),
 			patch(
 				f"{MODULE}.assert_party_access",
@@ -63,7 +63,7 @@ class TestLegacyPartyCompanyEnforcement(FrappeTestCase):
 		transaction.save = Mock()
 
 		with (
-			patch(f"{MODULE}.frappe.get_doc", return_value=transaction),
+			patch(f"{MODULE}.assert_bank_transaction_access", return_value=transaction),
 			patch(
 				f"{MODULE}.assert_company_access",
 				side_effect=frappe.PermissionError,
@@ -86,7 +86,7 @@ class TestLegacyPartyCompanyEnforcement(FrappeTestCase):
 		)
 		transaction.save = lambda: None
 		with (
-			patch(f"{MODULE}.frappe.get_doc", return_value=transaction),
+			patch(f"{MODULE}.assert_bank_transaction_access", return_value=transaction),
 			patch(f"{MODULE}.assert_company_access") as assert_company,
 			patch(f"{MODULE}.assert_party_access") as assert_party,
 			patch(f"{MODULE}.frappe.db.get_all", return_value=[transaction]),
@@ -107,17 +107,15 @@ class TestLegacyPartyCompanyEnforcement(FrappeTestCase):
 	def test_journal_entry_rejects_before_new_document(self):
 		with (
 			patch(
-				f"{MODULE}.frappe.db.get_values",
-				return_value=[
-					frappe._dict(
-						name="_Test Bank Transaction",
-						deposit=10,
-						withdrawal=0,
-						bank_account="_Test Bank Account",
-						currency="NZD",
-						unallocated_amount=10,
-					)
-				],
+				f"{MODULE}.assert_bank_transaction_access",
+				return_value=frappe._dict(
+					name="_Test Bank Transaction",
+					deposit=10,
+					withdrawal=0,
+					bank_account="_Test Bank Account",
+					currency="NZD",
+					unallocated_amount=10,
+				),
 			),
 			patch(f"{MODULE}.frappe.get_value", side_effect=["Bank - TC", "_Test Company"]),
 			patch(f"{MODULE}.frappe.db.get_value", return_value="Income"),
@@ -138,18 +136,16 @@ class TestLegacyPartyCompanyEnforcement(FrappeTestCase):
 	def test_journal_entry_rejects_company_before_party_validation(self):
 		with (
 			patch(
-				f"{MODULE}.frappe.db.get_values",
-				return_value=[
-					frappe._dict(
-						name="_Test Bank Transaction",
-						deposit=10,
-						withdrawal=0,
-						bank_account="_Test Bank Account",
-						company="_Test Company",
-						currency="NZD",
-						unallocated_amount=10,
-					)
-				],
+				f"{MODULE}.assert_bank_transaction_access",
+				return_value=frappe._dict(
+					name="_Test Bank Transaction",
+					deposit=10,
+					withdrawal=0,
+					bank_account="_Test Bank Account",
+					company="_Test Company",
+					currency="NZD",
+					unallocated_amount=10,
+				),
 			),
 			patch(f"{MODULE}.frappe.get_value", return_value="Bank - TC"),
 			patch(f"{MODULE}.frappe.db.get_value", return_value="Income"),
@@ -173,16 +169,14 @@ class TestLegacyPartyCompanyEnforcement(FrappeTestCase):
 	def test_payment_entry_rejects_before_party_account_lookup(self):
 		with (
 			patch(
-				f"{MODULE}.frappe.db.get_values",
-				return_value=[
-					frappe._dict(
-						name="_Test Bank Transaction",
-						deposit=10,
-						bank_account="_Test Bank Account",
-						currency="NZD",
-						unallocated_amount=10,
-					)
-				],
+				f"{MODULE}.assert_bank_transaction_access",
+				return_value=frappe._dict(
+					name="_Test Bank Transaction",
+					deposit=10,
+					bank_account="_Test Bank Account",
+					currency="NZD",
+					unallocated_amount=10,
+				),
 			),
 			patch(f"{MODULE}.frappe.get_cached_value", side_effect=["Bank - TC", "_Test Company"]),
 			patch(f"{MODULE}.assert_company_access"),
@@ -200,17 +194,15 @@ class TestLegacyPartyCompanyEnforcement(FrappeTestCase):
 	def test_payment_entry_rejects_company_before_party_account_lookup(self):
 		with (
 			patch(
-				f"{MODULE}.frappe.db.get_values",
-				return_value=[
-					frappe._dict(
-						name="_Test Bank Transaction",
-						deposit=10,
-						bank_account="_Test Bank Account",
-						company="_Test Company",
-						currency="NZD",
-						unallocated_amount=10,
-					)
-				],
+				f"{MODULE}.assert_bank_transaction_access",
+				return_value=frappe._dict(
+					name="_Test Bank Transaction",
+					deposit=10,
+					bank_account="_Test Bank Account",
+					company="_Test Company",
+					currency="NZD",
+					unallocated_amount=10,
+				),
 			),
 			patch(f"{MODULE}.frappe.get_cached_value", return_value="Bank - TC"),
 			patch(

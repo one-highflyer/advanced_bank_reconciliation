@@ -4,6 +4,15 @@ CI runs on pull requests and pushes to `main` with read access. The shared
 release workflow checks the latest push CI result and the current commit on
 `main`. A manual run uses the same checks.
 
+## Version 15
+
+The first successful release after `v1.11.1` uses the version and changelog
+committed in the pull request. The GitHub App creates `v15.0.0` on the tested
+commit. A retry on that commit skips publication. Later commits use
+semantic-release for patches and minor releases on the stable 15.x series.
+A `BREAKING CHANGE:` footer triggers a minor release within this series.
+Releases outside that series require a separate version policy change.
+
 ## Repository setup
 
 1. Install the public release GitHub App on selected public repositories only.

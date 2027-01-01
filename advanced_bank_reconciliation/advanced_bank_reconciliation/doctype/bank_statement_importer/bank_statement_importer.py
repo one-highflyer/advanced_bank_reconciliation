@@ -1,8 +1,6 @@
 # Copyright (c) 2024, High Flyer and contributors
 # For license information, please see license.txt
 import json
-import logging
-import os
 from datetime import datetime
 
 import frappe
@@ -15,8 +13,7 @@ from frappe.utils.xlsxutils import (
     read_xlsx_file_from_attached_file,
 )
 
-logger = frappe.logger("bank_rec", allow_site=True)
-logger.setLevel(logging.INFO)
+from advanced_bank_reconciliation.utils.logger import get_logger
 
 
 def flip_amount_for_credit_card(doc):
@@ -51,11 +48,7 @@ def flip_amount_for_credit_card(doc):
 
     doc.deposit = original_withdrawal
     doc.withdrawal = original_deposit
-    logger.info(
-        "Credit-card flip applied on statement import (%s): deposit %s -> %s, withdrawal %s -> %s",
-        doc.bank_account, original_deposit, doc.deposit,
-        original_withdrawal, doc.withdrawal,
-    )
+
 
 BANK_MAPPING_FIELD_ORDER = [
     "date",
@@ -91,76 +84,27 @@ def read_content(content, extension):
 
 
 def start_import(file_path, bank_account):
-    # Validate bank_account parameter
-    if not bank_account:
-        frappe.throw(_("Bank Account is required"), title="Validation Error")
+    from advanced_bank_reconciliation.api.statement_import import (
+        _account_context,
+        _bank_mapping,
+        _read_statement,
+    )
 
-    # Validate that bank account exists
-    if not frappe.db.exists("Bank Account", bank_account):
-        frappe.throw(
-            _("Bank Account '{0}' does not exist").format(bank_account),
-            title="Validation Error",
-        )
-
-    file_content = None
-    file_name = frappe.db.get_value("File", {"file_url": file_path})
-    if file_name:
-        extn = os.path.splitext(file_path)[1][1:]
-        file = frappe.get_doc("File", file_name)
-        file_content = file.get_content()
-        data = read_content(file_content, extn)
-        data_headers = data[0]
-        data_body = data[1:]
-
-    bank_mapping = {}
-    bank_doc = frappe.get_doc("Bank Account", bank_account)
-
-    # Validate that bank account is linked to a bank
-    if bank_doc.bank:
-        try:
-            bank = frappe.get_doc("Bank", bank_doc.bank)
-
-            # Safely get bank transaction mapping if it exists
-            if (
-                hasattr(bank, "bank_transaction_mapping")
-                and bank.bank_transaction_mapping
-            ):
-                # Get bank transaction mapping - swap key and value
-                for mapping in bank.bank_transaction_mapping:
-                    if hasattr(mapping, "bank_transaction_field") and hasattr(
-                        mapping, "file_field"
-                    ):
-                        bank_mapping[mapping.bank_transaction_field] = (
-                            mapping.file_field
-                        )
-
-            # Safely get date format with fallback
-            date_format = "Auto"  # Default fallback
-            if (
-                hasattr(bank, "bank_statement_date_format")
-                and bank.bank_statement_date_format
-            ):
-                date_format = bank.bank_statement_date_format
-            bank_mapping["date_format"] = date_format
-
-        except frappe.DoesNotExistError:
-            frappe.throw(
-                _("Bank '{0}' linked to Bank Account '{1}' does not exist").format(
-                    bank_doc.bank, bank_account
-                ),
-                title="Validation Error",
-            )
-    else:
-        # Bank account not linked to any bank - use default date format
-        bank_mapping["date_format"] = "Auto"
-        frappe.msgprint(
-            _(
-                "Bank Account '{0}' is not linked to any Bank. Using default settings."
-            ).format(bank_account),
-            title="Warning",
-        )
-
-    return {"header": data_headers, "body": data_body, "bank_mapping": bank_mapping}
+    account, _currency, _is_credit_card = _account_context(bank_account)
+    if not isinstance(file_path, str) or not file_path:
+        frappe.throw(_("Select an uploaded statement file."))
+    file_id = frappe.db.get_value("File", {"file_url": file_path})
+    # Desk has no encoding selector. Keep Frappe's CSV fallback order.
+    headers, rows, _file_hash = _read_statement(
+        file_id, fallback_encodings=("windows-1250", "windows-1252")
+    )
+    bank, mapping = _bank_mapping(account)
+    return {
+        "header": headers,
+        "body": rows,
+        "bank_mapping": mapping,
+        "can_save_mapping": bool(bank and frappe.has_permission("Bank", "write", doc=bank)),
+    }
 
 
 def parse_amount(amount_str):
@@ -177,7 +121,6 @@ def parse_amount(amount_str):
         and amount_str
         and str(amount_str).strip() not in ("0", "0.0", "0.00", "-", "")
     ):
-        logger.error("Failed to parse amount '%s'", amount_str)
         frappe.throw(
             _("Could not parse amount '{0}'. Please check your CSV format.").format(
                 amount_str
@@ -193,9 +136,9 @@ def parse_json_if_required(data):
         if not value:
             return {}
         try:
-            return json.loads(value)
+            parsed = json.loads(value)
+            return parsed if isinstance(parsed, dict) else {}
         except (json.JSONDecodeError, ValueError):
-            logger.warning("Failed to parse JSON from importer data: %s", value[:200])
             return {}
 
     if isinstance(data, dict):
@@ -249,49 +192,16 @@ def get_selected_bank_mapping(importer_data):
     return selected_mapping
 
 
-def save_bank_mapping_for_future_use(importer_data):
-    bank_account = importer_data.get("bank_account")
-    if not bank_account:
-        frappe.msgprint(
-            _("Could not save field mapping: no Bank Account was specified."),
-            title=_("Warning"),
-            indicator="orange",
-        )
-        return
+def save_bank_mapping_for_future_use(bank_account, importer_data):
+    from advanced_bank_reconciliation.api.statement_import import _mapping_save_state, _save_mapping
 
-    bank_account_doc = frappe.get_doc("Bank Account", bank_account)
-    if not bank_account_doc.bank:
-        frappe.msgprint(
-            _(
-                "Could not save field mapping because Bank Account '{0}' is not linked to a Bank."
-            ).format(bank_account),
-            title=_("Warning"),
-            indicator="orange",
-        )
-        return
-
-    bank = frappe.get_doc("Bank", bank_account_doc.bank)
-    selected_mapping = get_selected_bank_mapping(importer_data)
-
-    if hasattr(bank, "bank_transaction_mapping"):
-        bank.bank_transaction_mapping = [
-            row
-            for row in bank.bank_transaction_mapping
-            if row.bank_transaction_field not in BANK_MAPPING_FIELD_ORDER
-        ]
-
-        for fieldname in BANK_MAPPING_FIELD_ORDER:
-            file_field = selected_mapping.get(fieldname)
-            if file_field:
-                bank.append(
-                    "bank_transaction_mapping",
-                    {"bank_transaction_field": fieldname, "file_field": file_field},
-                )
-
-    if importer_data.get("date_format"):
-        bank.bank_statement_date_format = importer_data.get("date_format")
-
-    bank.save(ignore_permissions=True)
+    mapping = dict(importer_data, same_amount_field=is_truthy(importer_data.get("same_amount_field")))
+    bank, warnings = _mapping_save_state(bank_account, mapping)
+    for warning in warnings:
+        frappe.msgprint(warning, title=_("Warning"), indicator="orange")
+    if bank:
+        mapping["date_format"] = mapping.get("date_format") or bank.bank_statement_date_format or "Auto"
+        _save_mapping(bank, mapping)
 
 
 def normalize_mapping_for_headers(mapping, data_headers):
@@ -361,6 +271,9 @@ def normalize_mapping_for_headers(mapping, data_headers):
 
 
 def build_table(mapping, data_headers, data_body):
+    from advanced_bank_reconciliation.api.statement_import import _account_context
+
+    bank_account, currency, is_credit_card = _account_context(mapping.get("bank_account"))
     tbl = []
     tbl_header = [
         "Date",
@@ -376,11 +289,6 @@ def build_table(mapping, data_headers, data_body):
         "Other Party",
     ]
     tbl.append(tbl_header)
-
-    bank_account = frappe.get_doc("Bank Account", mapping["bank_account"])
-    account = frappe.get_doc("Account", bank_account.account)
-    currency = account.account_currency
-    matching = True
 
     mapping = normalize_mapping_for_headers(mapping, data_headers)
 
@@ -424,26 +332,7 @@ def build_table(mapping, data_headers, data_body):
         tbl_row.append(data_row[data_headers.index(mapping["reference_number_select"])])
         tbl_row.append(bank_account.name)
         tbl_row.append(currency)
-        # Duplicates
-        if matching:
-            duplicates = frappe.db.count(
-                "Bank Transaction",
-                filters={
-                    "bank_account": bank_account.name,
-                    "date": tbl_row[0],
-                    "deposit": tbl_row[1],
-                    "withdrawal": tbl_row[2],
-                    "reference_number": tbl_row[4],
-                    "description": tbl_row[3],
-                },
-            )
-            if duplicates > 0:
-                tbl_row.append(1)
-            else:
-                matching = False
-                tbl_row.append(0)
-        else:
-            tbl_row.append(0)
+        tbl_row.append(0)  # Duplicate flags are set after reading the whole statement.
 
         # Particulars
         particulars_value = ""
@@ -475,7 +364,39 @@ def build_table(mapping, data_headers, data_body):
 
         tbl.append(tbl_row)
 
+    for index in _duplicate_indices(tbl[1:], bank_account.name, is_credit_card):
+        tbl[index + 1][7] = 1
     return tbl
+
+
+def _duplicate_indices(rows, bank_account, is_credit_card):
+    """Flag existing transactions and later copies of a row in the same statement."""
+    from advanced_bank_reconciliation.api.statement_import import _fingerprint
+
+    if not rows:
+        return []
+    existing = frappe.get_list(
+        "Bank Transaction",
+        filters={
+            "bank_account": bank_account,
+            "docstatus": ["!=", 2],
+            "date": ["in", sorted({str(row[0]) for row in rows if row[0]})],
+        },
+        fields=["date", "deposit", "withdrawal", "description", "reference_number"],
+        limit_page_length=0,
+    )
+    seen = {_fingerprint(row) for row in existing}
+    duplicates = []
+    for index, row in enumerate(rows):
+        deposit, withdrawal = (row[2], row[1]) if is_credit_card else (row[1], row[2])
+        key = _fingerprint({
+            "date": row[0], "deposit": deposit, "withdrawal": withdrawal,
+            "description": row[3], "reference_number": row[4],
+        })
+        if key in seen:
+            duplicates.append(index)
+        seen.add(key)
+    return duplicates
 
 
 def parse_date(date_str, format):
@@ -514,46 +435,42 @@ def parse_date(date_str, format):
     if pattern:
         try:
             return datetime.strptime(str(date_str), pattern).date()
-        except (ValueError, TypeError) as e:
-            logger.warning(
-                "Failed to parse date '%s' with format '%s': %s",
-                date_str,
-                format,
-                str(e),
-            )
+        except (ValueError, TypeError):
             pass
 
     # Fallback to auto detection
     try:
         return getdate(date_str)
-    except (ValueError, TypeError) as e:
-        logger.error(
-            "Failed to parse date '%s' with auto detection: %s", date_str, str(e)
-        )
+    except (ValueError, TypeError):
         return None
 
 
 @frappe.whitelist()
 def form_start_import(data_import, bank_account):
-    out = start_import(data_import, bank_account)
-    return out
+    return start_import(data_import, bank_account)
 
 
 @frappe.whitelist()
 def map_fields(data, data_headers, data_body):
-    out = build_table(json.loads(data), json.loads(data_headers), json.loads(data_body))
-    return out
+    from advanced_bank_reconciliation.api.statement_import import _json_value
+
+    return build_table(
+        _json_value(data, "Column mapping", dict),
+        _json_value(data_headers, "Column headers", list),
+        _json_value(data_body, "Statement rows", list),
+    )
 
 
 @frappe.whitelist()
 def get_last_transaction(bank_account):
-    logger.info("Getting last transaction for bank account: %s", bank_account)
-    # get the last bank transaction doc ordered by date desc for the given bank account
-    last_transaction = frappe.get_all(
+    from advanced_bank_reconciliation.api.statement_import import _account_context
+
+    _account_context(bank_account)
+    last_transaction = frappe.get_list(
         "Bank Transaction",
         filters={"bank_account": bank_account, "docstatus": 1},
-        fields=["date", "deposit", "withdrawal"],
-        order_by="date desc",
+        fields=["date", "deposit", "withdrawal", "currency"],
+        order_by="date desc, creation desc",
         limit_page_length=1,
     )
 
@@ -562,12 +479,30 @@ def get_last_transaction(bank_account):
     return None
 
 
-@frappe.whitelist()
-def publish_records(data_import, importer_data=None):
+@frappe.whitelist(methods=["POST"])
+def publish_records(data_import, importer_data=None, confirmed_duplicate_rows=None):
+    from advanced_bank_reconciliation.api.statement_import import _account_context, _indices, _json_value
+
+    dataset = _json_value(data_import, "Bank statement", list)[1:]
+    if not dataset or any(not isinstance(row, list) or len(row) < 7 for row in dataset):
+        frappe.throw(_("Map the statement columns again before importing."))
+    mapping = parse_json_if_required(importer_data)
+    account, currency, is_credit_card = _account_context(dataset[0][5], for_update=True)
+    if mapping.get("bank_account", account.name) != account.name or any(
+        row[5] != account.name or row[6] != currency for row in dataset
+    ):
+        frappe.throw(_("The bank account or currency changed. Map the statement again."))
+
+    for permission in ("create", "submit"):
+        frappe.has_permission("Bank Transaction", permission, throw=True)
+
+    confirmed = _indices(confirmed_duplicate_rows or [], "Confirmed duplicate rows", len(dataset))
+    if confirmed != _duplicate_indices(dataset, account.name, is_credit_card):
+        frappe.throw(_("Review and confirm the possible duplicates before importing."))
+
     import_success = False
+    frappe.db.savepoint("bank_statement_rows")
     try:
-        dataset = (json.loads(data_import))[1:]
-        logger.info("Importing %s bank transactions", len(dataset))
         for item in dataset:
             bank_transaction_dict = {
                 "date": item[0],
@@ -605,21 +540,21 @@ def publish_records(data_import, importer_data=None):
             flip_amount_for_credit_card(bank_transaction)
             bank_transaction.insert()
             bank_transaction.submit()
-        logger.info("Bank transactions submitted successfully")
         import_success = True
-    except Exception as e:
-        logger.error("Publish records error: %s", str(e), exc_info=True)
-        frappe.db.rollback()
+    except Exception:
+        frappe.db.rollback(save_point="bank_statement_rows")
+        get_logger().exception("Could not import statement rows")
 
-    # Save bank mapping independently of import outcome
-    parsed_importer_data = parse_json_if_required(importer_data)
-    if is_truthy(parsed_importer_data.get("save_mapping_for_future_use")):
+    # Mapping saves are independent of statement imports and need normal Bank access.
+    if is_truthy(mapping.get("save_mapping_for_future_use")):
+        frappe.db.savepoint("bank_statement_mapping")
         try:
-            save_bank_mapping_for_future_use(parsed_importer_data)
-        except Exception as e:
-            logger.error("Failed to save bank mapping: %s", str(e), exc_info=True)
+            save_bank_mapping_for_future_use(account, mapping)
+        except Exception:
+            frappe.db.rollback(save_point="bank_statement_mapping")
+            get_logger().exception("Could not save bank statement mapping")
             frappe.msgprint(
-                _("Saving the field mapping for future use failed: {0}").format(str(e)),
+                _("The field mapping could not be saved."),
                 title=_("Warning"),
                 indicator="orange",
             )

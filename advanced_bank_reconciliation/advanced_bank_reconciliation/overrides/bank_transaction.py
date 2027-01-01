@@ -1,8 +1,13 @@
-import logging
+from math import isfinite
 
 import frappe
 from frappe.utils import flt
 
+from advanced_bank_reconciliation.utils.bank_allocations import (
+    get_bank_amounts,
+    get_consumed_allocations,
+    get_voucher_clearance_dates,
+)
 from advanced_bank_reconciliation.utils.logger import (
     get_logger,
 )
@@ -40,6 +45,9 @@ def validate_internal_transfer_selection(transaction, vouchers):
         for row in transaction.get("payment_entries", [])
     ]
     rows = existing + list(vouchers)
+    keys = [(row["payment_doctype"], row["payment_name"]) for row in rows]
+    if len(keys) != len(set(keys)):
+        frappe.throw(frappe._("Select each voucher only once."))
     transfers = []
     has_negative = any(flt(row.get("amount")) < 0 for row in rows)
     for row in rows:
@@ -53,9 +61,6 @@ def validate_internal_transfer_selection(transaction, vouchers):
                 has_negative = True
     if not transfers:
         return {}
-    keys = [(row["payment_doctype"], row["payment_name"]) for row in vouchers]
-    if len(keys) != len(set(keys)):
-        frappe.throw(frappe._("Select each voucher only once."))
     if has_negative:
         frappe.throw(
             frappe._(
@@ -107,9 +112,8 @@ def validate_internal_transfer_selection(transaction, vouchers):
 class ExtendedBankTransaction(BankTransaction):
     @frappe.whitelist()
     def remove_payment_entries(self):
-        # Removal mutates the child table. Iterate a copy to unlink every row.
-        for payment_entry in list(self.payment_entries):
-            self.remove_payment_entry(payment_entry)
+        # ERPNext delinks removed rows in before_update_after_submit.
+        self.set("payment_entries", [])
         self.save()
 
     def clear_linked_payment_entry(self, payment_entry, clearance_date=None):
@@ -130,18 +134,24 @@ class ExtendedBankTransaction(BankTransaction):
             )
         super().clear_linked_payment_entry(payment_entry, clearance_date)
 
+    def before_submit(self):
+        self._validate_added_allocations(self.payment_entries)
+        super().before_submit()
+
+    def on_submit(self):
+        self._clear_added_vouchers()
+
     def before_update_after_submit(self):
+        self._previous_payments = self.get_doc_before_save().payment_entries
+        previous = {row.name for row in self._previous_payments}
+        self._validate_added_allocations([row for row in self.payment_entries if row.name not in previous])
         super().before_update_after_submit()
-        # Fetch the current state of the document from the database
-        existing_doc = frappe.get_doc(self.doctype, self.name)
-        # Store the current state of the child table
-        self._previous_payments = existing_doc.get("payment_entries")
 
     def on_update_after_submit(self):
         self.process_removed_payment_entries()
+        self._clear_added_vouchers()
 
-        # Trigger background validation if payment entries were added or modified
-        if self.payment_entries and len(self.payment_entries) > 0:
+        if any(row.payment_document in ("Sales Invoice", "Purchase Invoice") for row in self.payment_entries):
             self.trigger_background_validation()
 
     def on_cancel(self):
@@ -332,6 +342,7 @@ class ExtendedBankTransaction(BankTransaction):
                 frappe.enqueue(
                     "advanced_bank_reconciliation.advanced_bank_reconciliation.doctype.advance_bank_reconciliation_tool.advance_bank_reconciliation_tool.validate_single_bank_transaction",
                     bank_transaction_name=self.name,
+                    enqueue_after_commit=True,
                     queue="long",
                     timeout=300,
                     job_name="validate_bank_transaction_%s" % self.name,
@@ -376,57 +387,108 @@ class ExtendedBankTransaction(BankTransaction):
             self.clear_linked_payment_entry(payment_entry, clearance_date=None)
 
     def add_payment_entries(self, vouchers):
-        "Add the vouchers with zero allocation. Save() will perform the allocations and clearance"
-        logger = get_logger()
-        validate_internal_transfer_selection(self, vouchers)
+        """Stage the selection. The submit hooks validate amounts before any clearance."""
+        self.check_permission("write")
+        frappe.has_permission("Bank Account", "read", self.bank_account, throw=True)
+        transfers = validate_internal_transfer_selection(self, vouchers)
+        start = len(self.payment_entries)
+        super().add_payment_entries(vouchers)
+        self.validate_duplicate_references()
+        precision = self.precision("allocated_amount", "payment_entries")
+        for row, voucher in zip(self.payment_entries[start:], vouchers):
+            if row.payment_document == "Bank Transaction":
+                # ERPNext uses zero as the marker to allocate and link both statements.
+                self._validate_statement(row)
+                continue
+            if row.payment_document == "Payment Entry" and row.payment_entry in transfers:
+                row.allocated_amount = transfers[row.payment_entry]
+            else:
+                row.allocated_amount = get_voucher_allocation_amount(voucher, precision)
+                if not row.allocated_amount or not isfinite(row.allocated_amount):
+                    frappe.throw(frappe._("Select a non-zero amount to reconcile."))
+        self.update_allocated_amount()
 
-        if 0.0 >= self.unallocated_amount:
-            frappe.throw(
-                frappe._("Bank Transaction {0} is already fully reconciled").format(
-                    self.name
-                )
-            )
+    def _validate_statement(self, row):
+        other = frappe.get_doc("Bank Transaction", row.payment_entry)
+        other.check_permission("write")
+        if (
+            other.docstatus != 1
+            or other.bank_account != self.bank_account
+            or bool(other.deposit) == bool(self.deposit)
+            or other.unallocated_amount <= 0
+        ):
+            frappe.throw(frappe._("Select an open transaction in the opposite direction on this bank account."))
 
-        # Round to the child field's precision so the in-memory value matches
-        # what gets persisted. Without this, an unrounded float
-        # (e.g. 110.28999999999996 from JS arithmetic) triggers
-        # UpdateAfterSubmitError on the subsequent save in reconcile_vouchers,
-        # because validate_update_after_submit compares the unrounded
-        # in-memory value against the rounded DB value.
-        allocated_precision = self.precision("allocated_amount", "payment_entries")
+    def _validate_added_allocations(self, rows):
+        """Validate newly added rows against submitted bank GL amounts, including tax."""
+        self._added_vouchers = {}
+        if not rows:
+            return
+        frappe.has_permission("Bank Account", "read", self.bank_account, throw=True)
+        for row in rows:
+            if row.payment_document in ("Payment Entry", "Journal Entry"):
+                frappe.has_permission(row.payment_document, "read", row.payment_entry, throw=True)
+                self._added_vouchers[(row.payment_document, row.payment_entry)] = row
+        if self._added_vouchers:
+            self._validate_bank_vouchers(rows)
+        self.update_allocated_amount()
+        if self.unallocated_amount < 0:
+            frappe.throw(frappe._("The selected allocations exceed the bank transaction amount."))
+        # Paid invoice returns use a negative amount even when they match the statement.
+        # An opposite payment or journal can only offset a larger receipt or withdrawal.
+        if self.unallocated_amount == 0 and self.allocated_amount < 0 and any(
+            row.payment_document in ("Payment Entry", "Journal Entry") and row.allocated_amount < 0
+            for row in self.payment_entries
+        ):
+            frappe.throw(frappe._("A payment or journal offset cannot settle a bank transaction in the opposite direction."))
 
-        added = False
-        for voucher in vouchers:
-            # Can't add same voucher twice
-            found = False
-            for pe in self.payment_entries:
-                if (
-                    pe.payment_document == voucher["payment_doctype"]
-                    and pe.payment_entry == voucher["payment_name"]
-                ):
-                    found = True
+    def _validate_bank_vouchers(self, rows):
+        account = frappe.get_cached_value("Bank Account", self.bank_account, "account")
+        keys = list(self._added_vouchers)
+        posted = get_bank_amounts(keys)
+        used = get_consumed_allocations(keys)
+        precision = self.precision("allocated_amount", "payment_entries")
+        # A matched refund and its receipt must be applied together at their signed amounts.
+        automatic = frappe.flags.auto_reconcile_vouchers is True and all(
+            row.allocated_amount >= 0 for row in self._added_vouchers.values()
+        )
+        added = {row.name for row in rows}
+        previous = sum(row.allocated_amount for row in self.payment_entries if row.name not in added)
+        remaining = flt(abs(flt(self.withdrawal) - flt(self.deposit)) - previous, precision)
+        for key, row in list(self._added_vouchers.items()):
+            bank_amount = posted.get(key, {}).get(account)
+            if not bank_amount or None in posted[key].values():
+                frappe.throw(frappe._("The voucher must have an unambiguous amount on this bank account."))
+            amount = flt(row.allocated_amount, precision)
+            direct = (bank_amount > 0) == bool(self.deposit)
+            consumed = used.get(key, {}).get(account, {}).get("total", 0)
+            available = flt(abs(bank_amount) - consumed, precision)
+            if automatic:
+                if not direct or available <= 0 or remaining <= 0:
+                    self.remove(row)
+                    del self._added_vouchers[key]
+                    continue
+                amount = min(available, remaining)
+                remaining = flt(remaining - amount, precision)
+            elif amount and (amount > 0) != direct:
+                frappe.throw(frappe._("The voucher does not match the direction of this bank allocation."))
+            elif not amount and direct:
+                # A zero row entered in the standard Bank Transaction form requests automatic allocation.
+                amount = min(available, remaining)
+                remaining = flt(remaining - amount, precision)
+            elif len(rows) == 1 and direct and amount == available:
+                # A full voucher offered for a smaller statement leaves a remainder.
+                amount = min(available, remaining)
+            if not amount or not isfinite(amount) or abs(amount) > available:
+                frappe.throw(frappe._("The allocation must be within the remaining voucher amount."))
+            row.allocated_amount = amount
 
-            if not found:
-                logger.info(
-                    "Voucher: %s being added to bank transaction %s", voucher, self.name
-                )
-                # An internal transfer has two bank legs, so its amount must come
-                # from the GL entry for this Bank Transaction's account. Keep the
-                # supplied amount for other vouchers because ABR supports signed
-                # refund and mixed allocations.
-                pe = {
-                    "payment_document": voucher["payment_doctype"],
-                    "payment_entry": voucher["payment_name"],
-                    "allocated_amount": get_voucher_allocation_amount(
-                        voucher, allocated_precision
-                    ),
-                }
-                self.append("payment_entries", pe)
-                added = True
-
-        # runs on_update_after_submit
-        if added:
-            self.save()
+    def _clear_added_vouchers(self):
+        """Determine clearance after the transaction and all its rows are visible."""
+        rows = self._added_vouchers
+        for key, date in get_voucher_clearance_dates(list(rows)).items():
+            if date:
+                self.clear_linked_payment_entry(rows[key], date)
 
     def update_allocated_amount(self):
         """
@@ -442,7 +504,7 @@ class ExtendedBankTransaction(BankTransaction):
         signed. We compute against abs(sum) so that:
           - All-positive allocations behave as upstream
           - Batched mixed allocations summing to BT magnitude still net to zero
-          - Standalone single-sign allocations (positive OR negative) work
+          - Standalone paid invoice returns retain their negative amount
         self.allocated_amount stays signed (sum, not abs) so downstream consumers
         see the net as users entered it.
         """

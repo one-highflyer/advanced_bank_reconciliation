@@ -1,3 +1,15 @@
+## [15.0.0](https://github.com/one-highflyer/advanced_bank_reconciliation/compare/v1.11.1...v15.0.0)
+
+Version numbers now follow the ERPNext v15 series. The previous release was 1.11.1.
+
+### Bug Fixes
+
+* Match posted bank amounts and track splits, refunds, taxes and transfers when setting clearance dates.
+* Skip ambiguous automatic matches and protect existing payments when a batch fails.
+* Check company, account, voucher and file access during reconciliation and statement import.
+* Improve duplicate detection, CSV handling and currency display in the statement importer.
+* Keep voucher selections and allocation totals consistent across Desk and Bank Rec.
+
 ## [1.11.1](https://github.com/one-highflyer/advanced_bank_reconciliation/compare/v1.11.0...v1.11.1) (2026-12-16)
 
 

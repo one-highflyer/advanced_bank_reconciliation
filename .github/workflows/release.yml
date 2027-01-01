@@ -15,6 +15,7 @@ jobs:
   release:
     uses: one-highflyer/highflyer-github-actions/.github/workflows/semantic-release.yml@cecea3a1fef9db8f6a276a22c544ce4c67d97cb7
     with:
-      baseline: v1.*
+      # The first v15 release starts from the last v1 tag.
+      baseline: 'v[0-9]*'
     secrets:
       HF_PUBLIC_RELEASE_APP_PRIVATE_KEY: ${{ secrets.HF_PUBLIC_RELEASE_APP_PRIVATE_KEY }}

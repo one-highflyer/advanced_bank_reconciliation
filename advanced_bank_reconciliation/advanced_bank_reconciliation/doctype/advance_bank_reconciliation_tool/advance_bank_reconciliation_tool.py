@@ -1,19 +1,27 @@
 # Copyright (c) 2024, HighFlyer and contributors
 # For license information, please see license.txt
 import json
+import math
+from collections import defaultdict
 
 import frappe
 from advanced_bank_reconciliation.api.permission import (
+	assert_bank_account_access,
+	assert_bank_transaction_access,
+	assert_voucher_access,
 	assert_company_access,
 	assert_party_access,
+)
+from advanced_bank_reconciliation.utils.bank_allocations import (
+	allocation_limit,
+	get_bank_amounts,
+	get_consumed_allocations,
+	get_voucher_clearance_dates,
 )
 from advanced_bank_reconciliation.utils.logger import get_logger
 from erpnext import get_default_cost_center
 from erpnext.accounts.doctype.bank_reconciliation_tool.bank_reconciliation_tool import (
 	get_account_balance as get_erpnext_account_balance,
-)
-from erpnext.accounts.doctype.bank_transaction.bank_transaction import (
-	get_total_allocated_amount,
 )
 from erpnext.setup.utils import get_exchange_rate
 from frappe import _
@@ -41,6 +49,9 @@ def _get_party_display_value(doctype, docname, display_cache=None, meta_cache=No
 		"Supplier": "supplier_name",
 		"Employee": "employee_name",
 	}
+
+	if frappe.session.user != "Administrator" and not frappe.has_permission(doctype, "read", docname):
+		return ""
 
 	fieldname = title_field_map.get(doctype)
 	if not fieldname:
@@ -79,6 +90,16 @@ def _get_je_linked_party_reference(accounts, bank_account):
 	return None, None
 
 
+def _readable_names(doctype, names):
+	if not names or frappe.session.user == "Administrator":
+		return names
+	if not frappe.has_permission(doctype, "read"):
+		return set()
+	return set(frappe.get_list(
+		doctype, filters={"name": ["in", list(names)]}, pluck="name", limit_page_length=0,
+	))
+
+
 def _add_party_display_to_reconciled_transactions(transactions):
 	"""Populate a generic Party display for reconciled rows based on linked ERPNext docs."""
 	if not transactions:
@@ -106,6 +127,7 @@ def _add_party_display_to_reconciled_transactions(transactions):
 	}
 
 	payment_entries = {}
+	payment_entry_names = _readable_names("Payment Entry", payment_entry_names)
 	if payment_entry_names:
 		for row in frappe.get_all(
 			"Payment Entry",
@@ -115,6 +137,7 @@ def _add_party_display_to_reconciled_transactions(transactions):
 			payment_entries[row.name] = row
 
 	journal_entry_accounts = {}
+	journal_entry_names = _readable_names("Journal Entry", journal_entry_names)
 	if journal_entry_names:
 		for row in frappe.get_all(
 			"Journal Entry Account",
@@ -125,6 +148,7 @@ def _add_party_display_to_reconciled_transactions(transactions):
 			journal_entry_accounts.setdefault(row.parent, []).append(row)
 
 	sales_invoices = {}
+	sales_invoice_names = _readable_names("Sales Invoice", sales_invoice_names)
 	if sales_invoice_names:
 		for row in frappe.get_all(
 			"Sales Invoice",
@@ -134,6 +158,7 @@ def _add_party_display_to_reconciled_transactions(transactions):
 			sales_invoices[row.name] = row
 
 	purchase_invoices = {}
+	purchase_invoice_names = _readable_names("Purchase Invoice", purchase_invoice_names)
 	if purchase_invoice_names:
 		for row in frappe.get_all(
 			"Purchase Invoice",
@@ -225,7 +250,8 @@ def get_accounting_dimensions_for_dialog():
 
 @frappe.whitelist()
 def get_bank_transactions(bank_account, from_date=None, to_date=None):
-	# returns bank transactions for a bank account
+	assert_bank_account_access(bank_account)
+	frappe.has_permission("Bank Transaction", "read", throw=True)
 	filters = []
 	filters.append(["bank_account", "=", bank_account])
 	filters.append(["docstatus", "=", 1])
@@ -234,8 +260,9 @@ def get_bank_transactions(bank_account, from_date=None, to_date=None):
 		filters.append(["date", "<=", to_date])
 	if from_date:
 		filters.append(["date", ">=", from_date])
-	transactions = frappe.get_all(
+	transactions = frappe.get_list(
 		"Bank Transaction",
+		limit_page_length=0,
 		fields=[
 			"date",
 			"deposit",
@@ -246,6 +273,7 @@ def get_bank_transactions(bank_account, from_date=None, to_date=None):
 			"bank_account",
 			"company",
 			"unallocated_amount",
+			"allocated_amount",
 			"reference_number",
 			"party_type",
 			"party",
@@ -260,6 +288,8 @@ def get_bank_transactions(bank_account, from_date=None, to_date=None):
 
 @frappe.whitelist()
 def get_reconciled_bank_transactions(bank_account, from_date=None, to_date=None):
+	assert_bank_account_access(bank_account)
+	frappe.has_permission("Bank Transaction", "read", throw=True)
 	bank_transaction = frappe.qb.DocType("Bank Transaction")
 	bt_payments = frappe.qb.DocType("Bank Transaction Payments")
 
@@ -300,19 +330,21 @@ def get_reconciled_bank_transactions(bank_account, from_date=None, to_date=None)
 		query = query.where(bank_transaction.date >= from_date)
 
 	transactions = query.run(as_dict=True)
+	allowed = _readable_names("Bank Transaction", {row.name for row in transactions})
+	transactions = [row for row in transactions if row.name in allowed]
 	_add_party_display_to_reconciled_transactions(transactions)
 	return transactions
 
 @frappe.whitelist()
 def get_account_balance(bank_account: str, till_date):
-	bank = frappe.get_cached_doc("Bank Account", bank_account)
+	bank = assert_bank_account_access(bank_account)
 	return get_erpnext_account_balance(bank.name, till_date, bank.company)
 
 
 @frappe.whitelist()
 def update_bank_transaction(bank_transaction_name, reference_number, party_type=None, party=None):
 	# updates bank transaction based on the new parameters provided by the user from Vouchers
-	bank_transaction = frappe.get_doc("Bank Transaction", bank_transaction_name)
+	bank_transaction = assert_bank_transaction_access(bank_transaction_name, ptype="write")
 	company = bank_transaction.company or frappe.get_cached_value(
 		"Bank Account",
 		bank_transaction.bank_account,
@@ -337,6 +369,7 @@ def update_bank_transaction(bank_transaction_name, reference_number, party_type=
 			"bank_account",
 			"company",
 			"unallocated_amount",
+			"allocated_amount",
 			"reference_number",
 			"party_type",
 			"party",
@@ -405,20 +438,7 @@ def create_journal_entry_bts(
 	dimensions=None,
 ):
 	# Create a new journal entry based on the bank transaction
-	bank_transaction = frappe.db.get_values(
-		"Bank Transaction",
-		bank_transaction_name,
-		fieldname=[
-			"name",
-			"deposit",
-			"withdrawal",
-			"bank_account",
-			"company",
-			"currency",
-			"unallocated_amount",
-		],
-		as_dict=True,
-	)[0]
+	bank_transaction = assert_bank_transaction_access(bank_transaction_name, ptype="write")
 	company_account = frappe.get_value("Bank Account", bank_transaction.bank_account, "account")
 	account_type = frappe.db.get_value("Account", second_account, "account_type")
 	if account_type in ["Receivable", "Payable"]:
@@ -611,20 +631,7 @@ def create_payment_entry_bts(
 	from erpnext.accounts.party import get_party_account
 
 	# Create a new payment entry based on the bank transaction
-	bank_transaction = frappe.db.get_values(
-		"Bank Transaction",
-		bank_transaction_name,
-		fieldname=[
-			"name",
-			"unallocated_amount",
-			"deposit",
-			"bank_account",
-			"company",
-			"currency",
-		],
-		as_dict=True,
-	)[0]
-
+	bank_transaction = assert_bank_transaction_access(bank_transaction_name, ptype="write")
 	payment_type = "Receive" if bank_transaction.deposit > 0.0 else "Pay"
 
 	bank_account = frappe.get_cached_value("Bank Account", bank_transaction.bank_account, "account")
@@ -700,6 +707,7 @@ def auto_reconcile_vouchers(
 	from_reference_date=None,
 	to_reference_date=None,
 ):
+	frappe.has_permission("Bank Transaction", "write", throw=True)
 	bank_transactions = get_bank_transactions(bank_account, from_date=from_date, to_date=to_date)
 
 	if len(bank_transactions) > 10:
@@ -729,10 +737,21 @@ def auto_reconcile_vouchers(
 def start_auto_reconcile(
 	bank_transactions, from_date, to_date, filter_by_reference_date, from_reference_date, to_reference_date
 ):
+	previous = frappe.flags.auto_reconcile_vouchers
 	frappe.flags.auto_reconcile_vouchers = True
+	try:
+		return _auto_match(bank_transactions, from_date, to_date, filter_by_reference_date, from_reference_date, to_reference_date)
+	finally:
+		frappe.flags.auto_reconcile_vouchers = previous
+
+
+def _auto_match(bank_transactions, from_date, to_date, filter_by_reference_date, from_reference_date, to_reference_date):
 
 	reconciled, partially_reconciled = set(), set()
+	precision = frappe.get_precision("Bank Transaction", "unallocated_amount")
 	for transaction in bank_transactions:
+		if not transaction.reference_number:
+			continue
 		linked_payments = get_linked_payments(
 			transaction.name,
 			["payment_entry", "journal_entry"],
@@ -743,8 +762,31 @@ def start_auto_reconcile(
 			to_reference_date,
 		)
 
-		if not linked_payments:
+		linked = frappe.get_all(
+			"Bank Transaction Payments", filters={"parent": transaction.name},
+			fields=["payment_document", "payment_entry", "allocated_amount"],
+		)
+		linked_keys = {(row.payment_document, row.payment_entry) for row in linked}
+		linked_payments = [row for row in linked_payments if (row[1], row[2]) not in linked_keys]
+		if not linked_payments or not any(row[3] > 0 for row in linked_payments):
 			continue
+		# Payment and journal offsets must net to the statement direction. The
+		# magnitude comparison for paid invoice returns does not apply here.
+		has_offset = any(row[3] < 0 for row in linked_payments)
+		net = flt(sum(row[3] for row in linked_payments), precision)
+		remaining = flt(allocation_limit(transaction, net), precision)
+		if has_offset and (net <= 0 or net != remaining):
+			continue
+		# Leave transfer groups with offsets or competing partial matches for manual allocation.
+		oversubscribed = len(linked_payments) > 1 and net > remaining
+		if has_offset or oversubscribed or any(row.allocated_amount < 0 for row in linked):
+			payments = [row[2] for row in linked_payments if row[1] == "Payment Entry"]
+			if has_offset:
+				payments.extend(name for doctype, name in linked_keys if doctype == "Payment Entry")
+			if payments and frappe.db.exists(
+				"Payment Entry", {"name": ["in", payments], "payment_type": "Internal Transfer"}
+			):
+				continue
 
 		# Convert tuple format to dict format for processing
 		# linked_payments returns tuples: (rank, doctype, name, paid_amount, ...)
@@ -770,7 +812,6 @@ def start_auto_reconcile(
 	alert_message, indicator = get_auto_reconcile_message(partially_reconciled, reconciled)
 	frappe.msgprint(title=_("Auto Reconciliation"), msg=alert_message, indicator=indicator)
 
-	frappe.flags.auto_reconcile_vouchers = False
 
 
 def get_auto_reconcile_message(partially_reconciled, reconciled):
@@ -794,16 +835,46 @@ def get_auto_reconcile_message(partially_reconciled, reconciled):
 	return alert_message, indicator
 
 
+def _check_vouchers(transaction, vouchers):
+	if not isinstance(vouchers, list) or not vouchers:
+		frappe.throw(_("Select at least one voucher."))
+	for row in vouchers:
+		if not isinstance(row, dict):
+			frappe.throw(_("Invalid voucher."))
+		doctype, name = row.get("payment_doctype"), row.get("payment_name")
+		if doctype in ("Loan Repayment", "Loan Disbursement", "Bank Transaction"):
+			if not isinstance(name, str) or not name:
+				frappe.throw(_("Voucher name is required."))
+			doc = frappe.get_doc(doctype, name)
+			doc.check_permission("read")
+		else:
+			doc = assert_voucher_access(doctype, name)
+		if doc.docstatus != 1 or doc.company != transaction.company:
+			frappe.throw(_("Select a submitted voucher for the bank transaction company."))
+		amount = flt(row.get("amount"))
+		if not math.isfinite(amount):
+			frappe.throw(_("Enter a valid amount."))
+		if doctype in ("Sales Invoice", "Purchase Invoice"):
+			if amount < 0 and not doc.is_return:
+				frappe.throw(_("A negative invoice allocation requires a return."))
+			# Explicit regular invoices are supported alongside paid invoice matches.
+			if doc.paid_amount:
+				gl_account = frappe.get_cached_value("Bank Account", transaction.bank_account, "account")
+				if doctype == "Sales Invoice":
+					paid = sum(p.amount for p in doc.payments if p.account == gl_account)
+				else:
+					paid = doc.paid_amount if doc.cash_bank_account == gl_account else 0
+				if not paid or (amount < 0) != (paid < 0):
+					frappe.throw(_("Select a payment on this bank account in the correct direction."))
+
+
 @frappe.whitelist()
 def reconcile_vouchers(bank_transaction_name, vouchers):
-	# updated clear date of all the vouchers based on the bank transaction
-	vouchers = json.loads(vouchers)
-	transaction = frappe.get_doc("Bank Transaction", bank_transaction_name)
+	# The submitted document validates and allocates the rows during save.
+	vouchers = frappe.parse_json(vouchers)
+	transaction = assert_bank_transaction_access(bank_transaction_name, ptype="write")
+	_check_vouchers(transaction, vouchers)
 	transaction.add_payment_entries(vouchers)
-	transaction.validate_duplicate_references()
-	transaction.allocate_payment_entries()
-	transaction.update_allocated_amount()
-	transaction.set_status()
 	transaction.save()
 
 	return transaction
@@ -821,7 +892,7 @@ def unreconcile_bank_transaction(bank_transaction_name, cancel_linked_documents=
 		cancel_linked_documents: If True, cancel linked Payment Entries and Journal Entries
 	"""
 	cancel_linked_documents = cint(cancel_linked_documents)
-	transaction = frappe.get_doc("Bank Transaction", bank_transaction_name)
+	transaction = assert_bank_transaction_access(bank_transaction_name, ptype="write")
 
 	if not transaction.payment_entries:
 		frappe.throw(_("Bank Transaction {0} has no payment entries to unreconcile").format(bank_transaction_name))
@@ -880,13 +951,12 @@ def get_linked_payments(
 ):
 	from_date = getdate(from_date)
 	to_date = getdate(to_date)
-	print(f"Getting payment entries from {from_date} to {to_date} with bank account")
-	# get all matching payments for a bank transaction
-	transaction = frappe.get_doc("Bank Transaction", bank_transaction_name)
-	bank_account = frappe.db.get_values(
-		"Bank Account", transaction.bank_account, ["account", "company"], as_dict=True
-	)[0]
-	(gl_account, company) = (bank_account.account, bank_account.company)
+	transaction = assert_bank_transaction_access(bank_transaction_name)
+	bank_account = frappe.get_cached_doc("Bank Account", transaction.bank_account)
+	gl_account, company = bank_account.account, bank_account.company
+	if isinstance(document_types, str):
+		document_types = frappe.parse_json(document_types)
+	document_types = document_types or []
 	matching = check_matching(
 		gl_account,
 		company,
@@ -898,55 +968,54 @@ def get_linked_payments(
 		from_reference_date,
 		to_reference_date,
 	)
-	matching = subtract_allocations(gl_account, matching)
-
-	# An exact internal-transfer match must compare the amount still available
-	# on the bank leg, not the original GL amount. Other voucher types retain
-	# their established SQL exact-match behaviour.
-	if "exact_match" in (document_types or []):
-		precision = transaction.precision("unallocated_amount")
-		target_amount = flt(abs(transaction.unallocated_amount), precision)
-		matching = [
-			voucher
-			for voucher in matching
-			if len(voucher) <= 11
-			or not voucher[11]
-			or flt(abs(voucher[3]), precision) == target_amount
-		]
-
-	return matching
+	return subtract_allocations(gl_account, _readable_candidates(matching), transaction, "exact_match" in document_types)
 
 
-def subtract_allocations(gl_account, vouchers):
-	"Look up & subtract any existing Bank Transaction allocations"
-	copied = []
-
-	voucher_docs = [(voucher[1], voucher[2]) for voucher in vouchers]
-	voucher_allocated_amounts = get_total_allocated_amount(voucher_docs)
-
-	for voucher in vouchers:
-		amount = get_allocated_amount(voucher_allocated_amounts, voucher, gl_account)
-		if amount:
-			voucher_list = list(voucher)
-			voucher_list[3] -= amount
-			copied.append(tuple(voucher_list))
-		else:
-			copied.append(voucher)
-	return copied
+def _readable_candidates(rows):
+	"""Apply the user's link and role restrictions to SQL matching results in batches."""
+	if not rows or frappe.session.user == "Administrator":
+		return rows
+	names = defaultdict(set)
+	for row in rows:
+		names[row[1].removeprefix("Unpaid ")].add(row[2])
+	allowed = set()
+	for doctype, documents in names.items():
+		allowed.update((doctype, name) for name in _readable_names(doctype, documents))
+	return [row for row in rows if (row[1].removeprefix("Unpaid "), row[2]) in allowed]
 
 
-def get_allocated_amount(voucher_allocated_amounts, voucher, gl_account):
-	"""Get allocated amount for a voucher on a specific GL account"""
-	# voucher is a tuple with structure: (rank, doctype, name, paid_amount, ...)
-	voucher_key = (voucher[1], voucher[2])  # (doctype, name)
-
-	if not (voucher_details := voucher_allocated_amounts.get(voucher_key)):
-		return None
-
-	if not (row := voucher_details.get(gl_account)):
-		return None
-
-	return row.get("total")
+def subtract_allocations(gl_account, vouchers, transaction, exact_match=False):
+	"""Use the posted bank leg once per voucher, including taxes and split journal lines."""
+	keys = {(row[1], row[2]) for row in vouchers if row[1] != "Bank Transaction" and not row[1].startswith("Unpaid ")}
+	posted = get_bank_amounts([key for key in keys if key[0] in ("Payment Entry", "Journal Entry")])
+	consumed = get_consumed_allocations(list(keys))
+	precision = transaction.precision("unallocated_amount")
+	target = flt(transaction.unallocated_amount, precision)
+	direct_target = flt(allocation_limit(transaction, 1), precision)
+	remaining = []
+	seen = set()
+	for row in vouchers:
+		key = row[1], row[2]
+		amount = row[3]
+		if key[0] in ("Payment Entry", "Journal Entry"):
+			if key in seen:
+				continue
+			seen.add(key)
+			amount = posted.get(key, {}).get(gl_account)
+			if not amount:
+				continue
+			if not transaction.deposit:
+				amount = -amount
+			if exact_match and amount < 0:
+				continue
+		# The Bank Transaction and unpaid invoice queries already return the remaining balance.
+		used = consumed.get(key, {}).get(gl_account, {}).get("total", 0)
+		balance = flt(abs(amount) - used, precision)
+		expected = direct_target if amount > 0 else target
+		if balance <= 0 or (exact_match and balance != expected):
+			continue
+		remaining.append((*row[:3], -balance if amount < 0 else balance, *row[4:]))
+	return remaining
 
 
 def check_matching(
@@ -976,6 +1045,10 @@ def check_matching(
 	)
 	filters = {
 		"amount": transaction.unallocated_amount,
+		"transaction_name": transaction.name,
+		"statement_account": transaction.bank_account,
+		"from_reference_date": getdate(from_reference_date) if from_reference_date else from_date,
+		"to_reference_date": getdate(to_reference_date) if to_reference_date else to_date,
 		# "payment_type": ["Receive", "Pay"],
 		"reference_no": transaction.reference_number,
 		"party_type": transaction.party_type,
@@ -1021,7 +1094,6 @@ def get_queries(
 
 	# get matching queries from all the apps
 	for method_name in frappe.get_hooks("get_matching_queries", app_name="advanced_bank_reconciliation"):
-		print(f"Matching queries: {method_name}")
 		queries.extend(
 			frappe.get_attr(method_name)(
 				bank_account,
@@ -1188,9 +1260,11 @@ def get_bt_matching_query(exact_match, transaction):
 			`tabBank Transaction`
 		WHERE
 			status != 'Reconciled'
-			AND name != '{transaction.name}'
-			AND bank_account = '{transaction.bank_account}'
-			AND {field} {'= %(amount)s' if exact_match else '> 0.0'}
+			AND docstatus = 1
+			AND name != %(transaction_name)s
+			AND bank_account = %(statement_account)s
+			AND {field} > 0.0
+			AND unallocated_amount {'= %(amount)s' if exact_match else '> 0.0'}
 	"""
 
 
@@ -1352,7 +1426,6 @@ def get_pe_matching_query(
 			"ELSE 0 END"
 		)
 		amount_comparison = amount_field
-		internal_transfer_side = "paid_to"
 	else:
 		# For withdrawals (bank transaction withdrawals), we want Pay payments where bank is paid_from
 		amount_field = (
@@ -1363,27 +1436,17 @@ def get_pe_matching_query(
 			"ELSE 0 END"
 		)
 		amount_comparison = amount_field
-		internal_transfer_side = "paid_from"
 
-	if exact_match:
-		# Existing Bank Transaction allocations are subtracted after this query.
-		# Keep directionally valid internal transfers in the result so exact-match
-		# filtering can compare their remaining bank-leg amount afterwards.
-		amount_condition = (
-			f"(({amount_comparison}) = %(amount)s OR "
-			f"(payment_type = 'Internal Transfer' AND {internal_transfer_side} = %(bank_account)s))"
-		)
-	else:
-		amount_condition = f"({amount_comparison}) != 0.0"
-	
-	filter_by_date = f"AND posting_date between '{from_date}' and '{to_date}'"
+	# Exact matching follows the account-specific allocation and GL calculation.
+	amount_condition = f"({amount_comparison}) != 0.0"
+	filter_by_date = "AND posting_date between %(from_date)s and %(to_date)s"
 	order_by = " posting_date"
 	filter_by_reference_no = ""
 	if cint(filter_by_reference_date):
-		filter_by_date = f"AND reference_date between '{from_reference_date}' and '{to_reference_date}'"
+		filter_by_date = "AND reference_date between %(from_reference_date)s and %(to_reference_date)s"
 		order_by = " reference_date"
 	if frappe.flags.auto_reconcile_vouchers is True:
-		filter_by_reference_no = f"AND reference_no = '{transaction.reference_number}'"
+		filter_by_reference_no = "AND reference_no = %(reference_no)s"
 	return f"""
 		SELECT
 			(CASE WHEN reference_no=%(reference_no)s THEN 1 ELSE 0 END
@@ -1432,14 +1495,14 @@ def get_je_matching_query(
 	# We have mapping at the bank level
 	# So one bank could have both types of bank accounts like asset and liability
 	# So cr_or_dr should be judged only on basis of withdrawal and deposit and not account type
-	filter_by_date = f"AND je.posting_date between '{from_date}' and '{to_date}'"
+	filter_by_date = "AND je.posting_date between %(from_date)s and %(to_date)s"
 	order_by = " je.posting_date"
 	filter_by_reference_no = ""
 	if cint(filter_by_reference_date):
-		filter_by_date = f"AND je.cheque_date between '{from_reference_date}' and '{to_reference_date}'"
+		filter_by_date = "AND je.cheque_date between %(from_reference_date)s and %(to_reference_date)s"
 		order_by = " je.cheque_date"
 	if frappe.flags.auto_reconcile_vouchers is True:
-		filter_by_reference_no = f"AND je.cheque_no = '{transaction.reference_number}'"
+		filter_by_reference_no = "AND je.cheque_no = %(reference_no)s"
 	return f"""
 		SELECT
 			(CASE WHEN je.cheque_no=%(reference_no)s THEN 1 ELSE 0 END
@@ -1470,9 +1533,7 @@ def get_je_matching_query(
 			AND je.voucher_type NOT IN ('Opening Entry')
 			AND (je.clearance_date IS NULL OR je.clearance_date='0000-00-00')
 			AND jea.account = %(bank_account)s
-			AND (jea.debit_in_account_currency {'= %(amount)s' if exact_match else '> 0.0'}
-			OR jea.credit_in_account_currency {'= %(amount)s' if exact_match else '> 0.0'})
-			AND je.docstatus = 1
+			AND (jea.debit_in_account_currency > 0 OR jea.credit_in_account_currency > 0)
 			{filter_by_date}
 			{filter_by_reference_no}
 			order by {order_by}
@@ -1694,6 +1755,26 @@ def get_unpaid_pi_matching_query(exact_match, company=None, for_deposit=False, f
 	"""
 
 
+def _invoice_for_payment(transaction, doctype, name):
+	if doctype not in ("Sales Invoice", "Purchase Invoice"):
+		frappe.throw(_("Select a Sales Invoice or Purchase Invoice."))
+	doc = assert_voucher_access(doctype, name)
+	if doc.company != transaction.company or doc.docstatus != 1:
+		frappe.throw(_("Select a submitted invoice for the bank transaction company."))
+	return doc
+
+
+def _payment_type(doctype, amount):
+	receiving = (doctype == "Sales Invoice") == (amount > 0)
+	return "Receive" if receiving else "Pay"
+
+
+def _payment_allocation(transaction, payment_type, amount):
+	"""The posted payment direction determines whether a payment offsets the statement."""
+	direct = (payment_type == "Receive") == bool(transaction.deposit)
+	return abs(amount) if direct else -abs(amount)
+
+
 @frappe.whitelist()
 def create_payment_entries_for_invoices(bank_transaction_name, invoices, auto_reconcile=True):
 	"""Create payment entries for unpaid invoices and optionally reconcile them with the bank transaction."""
@@ -1705,12 +1786,12 @@ def create_payment_entries_for_invoices(bank_transaction_name, invoices, auto_re
 	if isinstance(auto_reconcile, str):
 		auto_reconcile = auto_reconcile.lower() in ["true", "1", "yes"]
 
-	bank_transaction = frappe.get_doc("Bank Transaction", bank_transaction_name)
+	bank_transaction = assert_bank_transaction_access(bank_transaction_name, ptype="write")
 
 	if not invoices:
 		frappe.throw(_("No invoices selected for payment entry creation"))
 
-	logger.info("Creating payment entries for invoices: %s", invoices)
+	logger.info("Creating payment entries for %s invoices", len(invoices))
 
 	vouchers = []
 	created_payment_entries = []
@@ -1727,17 +1808,13 @@ def create_payment_entries_for_invoices(bank_transaction_name, invoices, auto_re
 		actual_doctype = invoice_type.replace("Unpaid ", "")
 
 		# Get the invoice document
-		invoice_doc = frappe.get_doc(actual_doctype, invoice_name)
+		invoice_doc = _invoice_for_payment(bank_transaction, actual_doctype, invoice_name)
 
-		# Determine payment type based on invoice type and allocated amount
+		payment_type = _payment_type(actual_doctype, allocated_amount)
 		if actual_doctype == "Sales Invoice":
-			# For negative amounts (returns), money goes out (Pay), otherwise money comes in (Receive)
-			payment_type = "Pay" if allocated_amount < 0 else "Receive"
 			party_type = "Customer"
 			party = invoice_doc.customer
 		else:  # Purchase Invoice
-			# For negative amounts (returns), money comes in (Receive), otherwise money goes out (Pay)
-			payment_type = "Receive" if allocated_amount < 0 else "Pay"
 			party_type = "Supplier"
 			party = invoice_doc.supplier
 
@@ -1766,7 +1843,7 @@ def create_payment_entries_for_invoices(bank_transaction_name, invoices, auto_re
 			{
 				"payment_doctype": "Payment Entry",
 				"payment_name": payment_entry.name,
-				"amount": allocated_amount,
+				"amount": _payment_allocation(bank_transaction, payment_type, allocated_amount),
 			}
 		)
 
@@ -1806,7 +1883,7 @@ def create_payment_entries_bulk(bank_transaction_name, invoices, regular_voucher
 		frappe.throw(_("No vouchers selected for reconciliation"))
 
 	# Basic fetch and state validation for the Bank Transaction
-	bt = frappe.get_doc("Bank Transaction", bank_transaction_name)
+	bt = assert_bank_transaction_access(bank_transaction_name, ptype="write")
 	if bt.docstatus != 1:
 		frappe.throw(_("Bank Transaction must be submitted"))
 	if flt(bt.unallocated_amount) <= 0:
@@ -1826,7 +1903,7 @@ def create_payment_entries_bulk(bank_transaction_name, invoices, regular_voucher
 		if not inv_name or not inv_dt or allocated == 0:
 			continue
 		actual_dt = inv_dt.replace("Unpaid ", "")
-		inv_doc = frappe.get_doc(actual_dt, inv_name)
+		inv_doc = _invoice_for_payment(bt, actual_dt, inv_name)
 		# Require submitted and positive outstanding (returns may be negative outstanding)
 		if inv_doc.docstatus != 1:
 			frappe.throw(_("Invoice {0} is not submitted").format(inv_name))
@@ -1838,9 +1915,9 @@ def create_payment_entries_bulk(bank_transaction_name, invoices, regular_voucher
 				frappe.utils.fmt_money(inv_doc.outstanding_amount, 2),
 				inv_name,
 			))
-		total_invoices_amount += allocated
+		total_invoices_amount += _payment_allocation(bt, _payment_type(actual_dt, allocated), allocated)
 
-	# 2) Sum regular vouchers amounts (treated as absolute allocations for pre-check)
+	# Preserve offsets when summing the signed amounts on this bank leg.
 	total_regular_amount = 0.0
 	for v in (regular_vouchers or []):
 		amt = flt((v or {}).get("amount", 0))
@@ -1850,7 +1927,10 @@ def create_payment_entries_bulk(bank_transaction_name, invoices, regular_voucher
 	# 3) Combined total must equal BT unallocated amount (within small tolerance)
 	# when the site has opted into strict validation.
 	combined_total = total_invoices_amount + total_regular_amount
-	if validate_selection_against_unallocated_amount and _selection_exceeds_unallocated(combined_total, bt.unallocated_amount):
+	limit = allocation_limit(bt, combined_total)
+	if abs(combined_total) > limit + 0.01:
+		frappe.throw(_("Selected amount exceeds the unallocated bank transaction amount."))
+	if validate_selection_against_unallocated_amount and _selection_exceeds_unallocated(combined_total, limit):
 		frappe.throw(_(
 			"Selected allocations total {0} but this Bank Transaction has {1} unallocated. "
 			"Please add or remove vouchers so the totals match, split the Bank Transaction, "
@@ -1858,7 +1938,7 @@ def create_payment_entries_bulk(bank_transaction_name, invoices, regular_voucher
 			"Advance Bank Reconciliation Settings."
 		).format(
 			frappe.utils.fmt_money(combined_total, 2),
-			frappe.utils.fmt_money(bt.unallocated_amount, 2),
+			frappe.utils.fmt_money(limit, 2),
 		))
 
 	# Deduplicate accidental duplicate invoice entries by (doctype, name, allocated)
@@ -1883,8 +1963,7 @@ def create_payment_entries_bulk(bank_transaction_name, invoices, regular_voucher
 	job_id = frappe.generate_hash(length=10)
 
 	try:
-		# Enqueue the background job
-		frappe.enqueue(
+		result = frappe.enqueue(
 			method=process_bulk_reconciliation,
 			queue="long",
 			timeout=3600,  # 1 hour timeout
@@ -1899,11 +1978,14 @@ def create_payment_entries_bulk(bank_transaction_name, invoices, regular_voucher
 			user=frappe.session.user
 		)
 
+		immediate = result if isinstance(result, dict) else {}
 		return {
 			"status": "completed" if not reconcile_unpaid_invoices_in_background else "queued",
+			"processed": immediate.get("processed", 0),
+			"failed": immediate.get("failed", 0),
 			"job_id": job_id,
 			"total_invoices": len(deduped_invoices),
-			"message": _("Reconciliation completed successfully.") if not reconcile_unpaid_invoices_in_background
+			"message": immediate.get("message", _("Reconciliation completed successfully.")) if not reconcile_unpaid_invoices_in_background
 					   else _("Reconciliation started in background. You will be notified when complete."),
 			"bank_transaction": bank_transaction_name
 		}
@@ -1919,6 +2001,8 @@ def _validate_bulk_transfer_selection(transaction, invoices, regular_vouchers):
 		validate_internal_transfer_selection,
 	)
 
+	if regular_vouchers:
+		_check_vouchers(transaction, regular_vouchers)
 	vouchers = list(regular_vouchers or [])
 	for row in (invoices or []):
 		if (
@@ -1950,7 +2034,7 @@ def process_bulk_reconciliation(bank_transaction_name, invoices, regular_voucher
 	logger = get_logger()
 
 	total_invoices = len(invoices)
-	batch_size = 100  # Process 100 invoices at a time to avoid DB transaction issues
+	batch_size = 100
 	processed = 0
 	failed = 0
 	all_vouchers = []
@@ -1965,7 +2049,7 @@ def process_bulk_reconciliation(bank_transaction_name, invoices, regular_voucher
 		# Send initial progress update
 		publish_progress(_job_id, 0, total_invoices, "Starting bulk reconciliation...")
 
-		bank_transaction = frappe.get_doc("Bank Transaction", bank_transaction_name)
+		bank_transaction = assert_bank_transaction_access(bank_transaction_name, ptype="write")
 		_validate_bulk_transfer_selection(bank_transaction, invoices, regular_vouchers)
 
 		# Re-validate available unallocated amount at job start
@@ -1977,65 +2061,21 @@ def process_bulk_reconciliation(bank_transaction_name, invoices, regular_voucher
 			batch_end = min(batch_start + batch_size, total_invoices)
 			batch = invoices[batch_start:batch_end]
 			
-			# Process this batch
-			batch_vouchers = []
 			for invoice_data in batch:
+				frappe.db.savepoint("invoice_payment")
 				try:
-					invoice_name = invoice_data.get("name")
-					invoice_type = invoice_data.get("doctype")
-					allocated_amount = flt(invoice_data.get("allocated_amount", 0))
-					
-					if not invoice_name or not invoice_type or allocated_amount == 0:
-						continue
-					
-					# Determine the actual doctype (remove 'Unpaid ' prefix)
-					actual_doctype = invoice_type.replace("Unpaid ", "")
-					
-					# Get the invoice document
-					invoice_doc = frappe.get_doc(actual_doctype, invoice_name)
-					
-					# Determine payment type based on invoice type and allocated amount
-					if actual_doctype == "Sales Invoice":
-						payment_type = "Pay" if allocated_amount < 0 else "Receive"
-						party_type = "Customer"
-						party = invoice_doc.customer
-					else:  # Purchase Invoice
-						payment_type = "Receive" if allocated_amount < 0 else "Pay"
-						party_type = "Supplier"
-						party = invoice_doc.supplier
-					
-					# Create payment entry
-					payment_entry = create_payment_entry_for_invoice(
-						invoice_doc,
-						bank_transaction,
-						allocated_amount,
-						payment_type,
-						party_type,
-						party,
+					created = create_payment_entries_for_invoices(
+						bank_transaction.name, [invoice_data], auto_reconcile=False
 					)
-					
-					batch_vouchers.append({
-						"payment_doctype": "Payment Entry",
-						"payment_name": payment_entry.name,
-						"amount": allocated_amount,
-					})
-					
+					all_vouchers.extend(created["vouchers"])
 					processed += 1
-					
 				except Exception as e:
-					logger.exception("Error processing invoice %s: %s", invoice_data.get("name"), str(e))
+					frappe.db.rollback(save_point="invoice_payment")
+					logger.exception("Error processing invoice %s", invoice_data.get("name"))
 					failed += 1
 					if first_error is None:
-						first_error = {
-							"invoice": invoice_data.get("name"),
-							"message": str(e),
-						}
-					continue
-			
-			# Commit this batch
-			frappe.db.commit()
-			all_vouchers.extend(batch_vouchers)
-			
+						first_error = {"invoice": invoice_data.get("name"), "message": str(e)}
+
 			# Send progress update
 			publish_progress(
 				_job_id, 
@@ -2044,97 +2084,43 @@ def process_bulk_reconciliation(bank_transaction_name, invoices, regular_voucher
 				f"Processed {batch_end} of {total_invoices} invoices..."
 			)
 			
-			# Small delay to prevent overwhelming the system
-			import time
-			time.sleep(0.1)
-		
-		# If there were no invoices to convert to PEs but we have regular vouchers,
-		# reconcile those directly.
-		if not all_vouchers and regular_vouchers:
-			publish_progress(_job_id, total_invoices, total_invoices, "Reconciling selected vouchers...")
-
-			# Final safety check against current unallocated amount
-			current_bt = frappe.get_doc("Bank Transaction", bank_transaction_name)
-			current_unalloc = current_bt.unallocated_amount
-			total_alloc = 0.0
-			for v in regular_vouchers:
-				total_alloc += v.get("amount", 0)
-			if _selection_exceeds_unallocated(total_alloc, current_unalloc):
-				raise Exception(
-					f"Selected vouchers total {total_alloc} exceed remaining unallocated amount {current_unalloc}"
-				)
-
-			updated_transaction = reconcile_vouchers(bank_transaction_name, json.dumps(regular_vouchers))
-			frappe.db.commit()
-
-			publish_completion(
-				_job_id,
-				success=True,
-				message="Successfully reconciled selected vouchers with bank transaction",
-				processed=processed,
-				failed=failed,
-				bank_transaction=updated_transaction.name,
-			)
-			return
-
-		# Now reconcile all created payment entries with the bank transaction
-		if all_vouchers:
-			publish_progress(_job_id, total_invoices, total_invoices, "Reconciling payment entries...")
-
-			# Add regular vouchers if any
-			if regular_vouchers:
-				all_vouchers.extend(regular_vouchers)
-			
-			# Reconcile all vouchers
-			# Final safety check: don't exceed current unallocated amount
-			try:
-				current_bt = frappe.get_doc("Bank Transaction", bank_transaction_name)
-				current_unalloc = abs(flt(current_bt.unallocated_amount))
-			except Exception as e:
-				logger.error("Failed to re-fetch Bank Transaction: %s: %s", bank_transaction_name, str(e), exc_info=True)
-				current_unalloc = abs(flt(bank_transaction.unallocated_amount))
-
-			# Compute combined intended allocation total (absolute values)
-			total_alloc = 0.0
-			for v in all_vouchers:
-				total_alloc += v.get("amount", 0)
-			if validate_selection_against_unallocated_amount and _selection_exceeds_unallocated(total_alloc, current_unalloc):
-				raise Exception(
-					f"Combined allocations {total_alloc} exceed remaining unallocated amount {current_unalloc}"
-				)
-
-			updated_transaction = reconcile_vouchers(bank_transaction_name, json.dumps(all_vouchers))
-			frappe.db.commit()
-			
-			# Send completion notification
-			publish_completion(
-				_job_id,
-				success=True,
-				message=f"Successfully created {processed} payment entries and reconciled bank transaction",
-				processed=processed,
-				failed=failed,
-				bank_transaction=updated_transaction.name
-			)
-		else:
+		# Commit new payments only when the final match has also succeeded.
+		all_vouchers.extend(regular_vouchers or [])
+		if not all_vouchers:
 			if first_error:
-				raise Exception(
-					f"No payment entries were created. First failure on {first_error['invoice']}: {first_error['message']}"
-				)
-			raise Exception("No payment entries were created")
-			
+				frappe.throw(_("No payments created. First failure on {0}: {1}").format(
+					first_error["invoice"], first_error["message"]
+				))
+			frappe.throw(_("No payment entries were created."))
+
+		publish_progress(_job_id, total_invoices, total_invoices, _("Reconciling selected vouchers..."))
+		bank_transaction.reload()
+		total = sum(flt(row["amount"]) for row in all_vouchers)
+		unallocated = allocation_limit(bank_transaction, total)
+		if abs(total) > unallocated + 0.01 or (
+			validate_selection_against_unallocated_amount and _selection_exceeds_unallocated(total, unallocated)
+		):
+			frappe.throw(_("Check the selected amounts against the remaining bank transaction balance."))
+		updated_transaction = reconcile_vouchers(bank_transaction.name, all_vouchers)
+		frappe.db.commit()
+		message = _("Reconciled the selected vouchers.")
+		if failed:
+			message = _("Created {0} payments. {1} invoices failed. Review the remaining balance.").format(processed, failed)
+		publish_completion(
+			_job_id, success=True, message=message, processed=processed,
+			failed=failed, bank_transaction=updated_transaction.name,
+		)
+		return {"processed": processed, "failed": failed, "message": message}
+
 	except Exception as e:
 		frappe.db.rollback()
 		logger.error("Bulk reconciliation failed: %s", str(e), exc_info=True)
-		
-		# Try to delete any partially created payment entries
-		cleanup_failed_reconciliation(all_vouchers)
-		
 		# Send failure notification
 		publish_completion(
 			_job_id,
 			success=False,
 			message=f"Bulk reconciliation failed: {str(e)}",
-			processed=processed,
+			processed=0,
 			failed=failed
 		)
 		raise
@@ -2176,20 +2162,6 @@ def publish_completion(job_id, success, message, processed=0, failed=0, bank_tra
 		},
 		user=frappe.session.user
 	)
-
-
-def cleanup_failed_reconciliation(vouchers):
-	"""Attempt to cancel and delete payment entries created during failed reconciliation"""
-	for voucher in vouchers:
-		try:
-			if voucher.get("payment_doctype") == "Payment Entry":
-				pe = frappe.get_doc("Payment Entry", voucher.get("payment_name"))
-				if pe.docstatus == 1:
-					pe.cancel()
-				frappe.delete_doc("Payment Entry", voucher.get("payment_name"), force=1)
-		except Exception as e:
-			logger.error(f"Error cleaning up payment entry {voucher.get('payment_name')}: {str(e)}")
-			continue
 
 
 def _selection_exceeds_unallocated(
@@ -2407,211 +2379,48 @@ def create_payment_entry_for_invoice(invoice_doc, bank_transaction, allocated_am
 
 @frappe.whitelist()
 def get_cleared_balance(bank_account, from_date, till_date):
-	print("Calculating cleared balance", bank_account, from_date, till_date)
-	opening_balance = get_account_balance(bank_account, from_date)
-
-	bank_transaction = frappe.qb.DocType("Bank Transaction")
-	bt_payments = frappe.qb.DocType("Bank Transaction Payments")
-	payment_entry = frappe.qb.DocType("Payment Entry")
-
-	payment_entries = frappe.db.sql(
-		"""
-		select
-			btp.payment_document,
-			pe.name as payment_entry,
-			CASE 
-				WHEN pe.payment_type = 'Receive' AND pe.paid_to = %(account)s THEN pe.received_amount
-				ELSE 0 
-			END as debit,
-			CASE 
-				WHEN pe.payment_type = 'Pay' AND pe.paid_from = %(account)s THEN pe.paid_amount
-				ELSE 0 
-			END as credit,
-			pe.posting_date, 
-			ifnull(pe.party,if(pe.paid_from=%(account)s,pe.paid_to,pe.paid_from)) as against_account, 
-			pe.clearance_date,
-			if(pe.paid_to=%(account)s, pe.paid_to_account_currency, pe.paid_from_account_currency) as account_currency
-		from `tabBank Transaction` as bt
-		inner join `tabBank Transaction Payments` as btp on bt.name = btp.parent
-		inner join `tabPayment Entry` as pe on btp.payment_entry = pe.name
-		where
-			bt.bank_account = %(account)s
-			and bt.docstatus = 1
-			and bt.unallocated_amount = 0.0
-			and bt.date <= %(till_date)s
-			and bt.date >= %(from_date)s
-			and btp.payment_document = "Payment Entry"
-		""",
-		{
-			"account": bank_account,
-			"from_date": from_date,
-			"till_date": till_date,
-		},
-		as_dict=True
-	)
-
-	journal_entries = frappe.db.sql(
-		"""
-		select
-			btp.payment_document,
-			je.name as payment_entry,
-			jea.debit_in_account_currency as debit,
-			jea.credit_in_account_currency as credit,
-			je.cheque_no as reference_no, 
-			je.cheque_date as ref_date, 
-			je.clearance_date, 
-			jea.account_currency
-
-		from `tabBank Transaction` as bt
-		inner join `tabBank Transaction Payments` as btp on bt.name = btp.parent
-		inner join `tabJournal Entry` as je on btp.payment_entry = je.name
-		inner join `tabJournal Entry Account` as jea on je.name = jea.parent
-		where
-			bt.bank_account = %(account)s
-			and bt.docstatus = 1
-			and bt.unallocated_amount = 0.0
-			and bt.date <= %(till_date)s
-			and bt.date >= %(from_date)s
-			and btp.payment_document = "Journal Entry"
-			and jea.account = %(account)s
-			and ifnull(je.is_opening, 'No') = 'No'
-		""",
-		{
-			"account": bank_account,
-			"from_date": from_date,
-			"till_date": till_date,
-		},
-		as_dict=True
-	)
-
-	# query = (
-	# 	frappe.qb.from_(bank_transaction)
-	# 	.select(
-			
-	# 	)
-	# 	.inner_join(bt_payments).on(bank_transaction.name == bt_payments.parent)
-	# 	.inner_join(payment_entry).on(bt_payments.payment_entry == payment_entry.name)
-	# 	.where(bank_transaction.bank_account == bank_account)
-	# 	.where(bank_transaction.docstatus == 1)
-	# 	.where(bank_transaction.unallocated_amount == 0.0)
-	# 	.where(bank_transaction.date <= till_date)
-	# 	.where(bank_transaction.date >= from_date)
-	# 	.where(bt_payments.payment_document == "Payment Entry")
-	# )
- 
-	total_debit, total_credit = 0.0, 0.0
-	for d in payment_entries:
-		total_debit += flt(d.debit)
-		total_credit += flt(d.credit)
-	
-	for d in journal_entries:
-		total_debit += flt(d.debit)
-		total_credit += flt(d.credit)
-
-	print("debit and credit", total_debit, total_credit)
-	
-	cleared_balance = opening_balance + total_debit - total_credit
-	return cleared_balance
+	frappe.has_permission("Bank Transaction", "read", throw=True)
+	# The core closing balance already includes the opening balance and cleared bank legs.
+	return get_account_balance(bank_account, till_date)
 
 
 @frappe.whitelist()
 def validate_bank_transactions(from_date, to_date, company, bank_account):
-	logger.info(f"Validating bank transactions from {from_date} to {to_date} for {company} and {bank_account}")
+	"""Repair clearance for fully covered vouchers, including earlier statement dates."""
+	bank = assert_bank_account_access(bank_account)
+	frappe.has_permission("Bank Transaction", "write", throw=True)
+	if bank.company != company:
+		frappe.throw(_("The bank account belongs to another company."), frappe.PermissionError)
 
-	bank_transaction = frappe.qb.DocType("Bank Transaction")
-	bt_payment = frappe.qb.DocType("Bank Transaction Payments")
-	payment_entry = frappe.qb.DocType("Payment Entry")
-
-	# Get the bank account's GL account for filtering
-	bank_gl_account = frappe.db.get_value("Bank Account", bank_account, "account")
-	
-	# Use SQL query to get the correct payment amount based on payment type
-	entries = frappe.db.sql(
-		"""
-		SELECT 
-			bt.name,
-			bt.date,
-			bt.deposit,
-			bt.withdrawal,
-			bt.unallocated_amount,
-			bt.party_type,
-			bt.party,
-			btp.payment_document,
-			btp.payment_entry,
-			btp.allocated_amount,
-			pe.payment_type,
-			CASE 
-				WHEN pe.payment_type = 'Receive' AND pe.paid_to = %(bank_gl_account)s THEN pe.received_amount
-				WHEN pe.payment_type = 'Pay' AND pe.paid_from = %(bank_gl_account)s THEN pe.paid_amount
-				ELSE 0 
-			END as payment_amount
-		FROM `tabBank Transaction` as bt
-		INNER JOIN `tabBank Transaction Payments` as btp ON bt.name = btp.parent
-		INNER JOIN `tabPayment Entry` as pe ON btp.payment_entry = pe.name
-		WHERE 
-			bt.company = %(company)s
-			AND bt.bank_account = %(bank_account)s
-			AND bt.date >= %(from_date)s
-			AND bt.date <= %(to_date)s
-			AND bt.docstatus = 1
-			AND btp.payment_document = 'Payment Entry'
-			AND (pe.clearance_date IS NULL OR pe.clearance_date != bt.date)
-		ORDER BY bt.date
-		""",
-		{
-			"bank_gl_account": bank_gl_account,
-			"company": company,
-			"bank_account": bank_account,
-			"from_date": from_date,
-			"to_date": to_date,
-		},
-		as_dict=True
+	transactions = frappe.get_list(
+		"Bank Transaction",
+		filters={"bank_account": bank.name, "company": company, "docstatus": 1,
+			"date": ["between", [from_date, to_date]]},
+		pluck="name", limit_page_length=0,
 	)
+	if not transactions:
+		return {"success": True}
 
-	logger.info(f"Found {len(entries)} entries with incorrect clearance date")
-	for entry in entries:
-		if entry.deposit > 0.0:
-			if entry.payment_type == "Receive" and entry.allocated_amount == entry.payment_amount:
-				logger.info(f"Setting clearance date for {entry.payment_entry}. Payment type {entry.payment_type}, Allocated amount {entry.allocated_amount}, Payment amount {entry.payment_amount}, Deposit {entry.deposit}")
-				frappe.db.set_value("Payment Entry", entry.payment_entry, "clearance_date", entry.date)
-			elif entry.payment_type == "Pay" and entry.allocated_amount == -entry.payment_amount:
-				logger.info(f"Setting clearance date for {entry.payment_entry}. Payment type {entry.payment_type}, Allocated amount {entry.allocated_amount}, Payment amount {entry.payment_amount}, Deposit {entry.deposit}")
-				frappe.db.set_value("Payment Entry", entry.payment_entry, "clearance_date", entry.date)
-		else:
-			if entry.payment_type == "Receive" and entry.allocated_amount == -entry.payment_amount:
-				logger.info(f"Setting clearance date for {entry.payment_entry}. Payment type {entry.payment_type}, Allocated amount {entry.allocated_amount}, Payment amount {entry.payment_amount}, Withdrawal {entry.withdrawal}")
-				frappe.db.set_value("Payment Entry", entry.payment_entry, "clearance_date", entry.date)
-			elif entry.payment_type == "Pay" and entry.allocated_amount == entry.payment_amount:
-				logger.info(f"Setting clearance date for {entry.payment_entry}. Payment type {entry.payment_type}, Allocated amount {entry.allocated_amount}, Payment amount {entry.payment_amount}, Withdrawal {entry.withdrawal}")
-				frappe.db.set_value("Payment Entry", entry.payment_entry, "clearance_date", entry.date)
+	sources = defaultdict(set)
+	for row in frappe.get_all(
+		"Bank Transaction Payments",
+		filters={"parent": ["in", transactions], "parenttype": "Bank Transaction",
+			"payment_document": ["in", ["Payment Entry", "Journal Entry"]]},
+		fields=["parent", "payment_document", "payment_entry"],
+	):
+		sources[(row.payment_document, row.payment_entry)].add(row.parent)
 
-	jle_allocations = frappe.db.sql(
-		"""
-		select 
-					bt.name,
-					btp.payment_entry,
-					IF(bt.deposit > 0.0, btp.allocated_amount, -btp.allocated_amount) as allocated_amount
-			from `tabBank Transaction` as bt
-					inner join `tabBank Transaction Payments` as btp on bt.name = btp.parent
-			where btp.payment_document = "Journal Entry"
-							and bt.bank_account = %(bank_account)s
-							and bt.docstatus = 1
-							and bt.date <= %(to_date)s
-							and bt.date >= %(from_date)s
-		""",
-		{
-			"bank_account": bank_account,
-			"from_date": from_date,
-			"to_date": to_date
-		},
-		as_dict=True
-	)
-	logger.info(f"Found {len(jle_allocations)} journal entry allocations")
-
-	jle_names = [d.payment_entry for d in jle_allocations]
-	for jle_name in jle_names:
-		clear_journal_entry(jle_name)
-
+	for key, date in get_voucher_clearance_dates(list(sources)).items():
+		if not date:
+			continue
+		doctype, name = key
+		if frappe.db.get_value(doctype, name, "clearance_date") == date:
+			continue
+		for source in sources[key]:
+			frappe.has_permission("Bank Transaction", "write", source, throw=True)
+		doc = assert_voucher_access(doctype, name, ptype="write")
+		if doc.docstatus == 1 and doc.company == company:
+			doc.db_set("clearance_date", date)
 	return {"success": True}
 
 
@@ -2620,6 +2429,7 @@ def validate_bank_transaction_async(bank_transaction_name):
 	"""
 	Validate a single bank transaction asynchronously using frappe.enqueue
 	"""
+	assert_bank_transaction_access(bank_transaction_name, ptype="write")
 	try:
 		frappe.enqueue(
 			"advanced_bank_reconciliation.advanced_bank_reconciliation.doctype.advance_bank_reconciliation_tool.advance_bank_reconciliation_tool.validate_single_bank_transaction",
@@ -2641,6 +2451,8 @@ def batch_validate_unvalidated_transactions(bank_account, from_date=None, to_dat
 	Find and validate bank transactions that might have missed automatic validation
 	This is useful for maintenance and catching up on transactions that weren't validated
 	"""
+	assert_bank_account_access(bank_account)
+	frappe.has_permission("Bank Transaction", "write", throw=True)
 	try:
 		try:
 			limit = int(limit)
@@ -2786,7 +2598,7 @@ def validate_single_bank_transaction(bank_transaction_name):
 		logger.info("Starting validation for bank transaction: %s", bank_transaction_name)
 		
 		# Load the bank transaction document
-		bank_transaction = frappe.get_doc("Bank Transaction", bank_transaction_name)
+		bank_transaction = assert_bank_transaction_access(bank_transaction_name, ptype="write")
 		
 		if bank_transaction.docstatus != 1:
 			logger.info("Bank transaction %s is not submitted, skipping validation", bank_transaction_name)
@@ -2797,30 +2609,29 @@ def validate_single_bank_transaction(bank_transaction_name):
 		
 		clearance_date_set = False
 		
+		dates = get_voucher_clearance_dates([
+			(row.payment_document, row.payment_entry) for row in bank_transaction.payment_entries
+			if row.payment_document in ("Payment Entry", "Journal Entry")
+		])
 		# Iterate through all payment entries in the bank transaction
 		for payment_entry in bank_transaction.payment_entries:
 			try:
 				logger.info("Processing %s: %s", payment_entry.payment_document, payment_entry.payment_entry)
 				
 				# Load the actual payment document
-				payment_doc = frappe.get_doc(payment_entry.payment_document, payment_entry.payment_entry)
+				if payment_entry.payment_document not in ("Payment Entry", "Journal Entry", "Sales Invoice", "Purchase Invoice"):
+					continue
+				payment_doc = assert_voucher_access(payment_entry.payment_document, payment_entry.payment_entry, ptype="write")
+				if payment_doc.docstatus != 1 or payment_doc.company != bank_transaction.company:
+					continue
 				
-				if payment_entry.payment_document == "Payment Entry":
-					# Validate payment entry clearance logic
-					should_set_clearance = validate_payment_entry_clearance(
-						bank_transaction, payment_entry, payment_doc, bank_gl_account
-					)
-					
-					if should_set_clearance and (not payment_doc.clearance_date or getdate(payment_doc.clearance_date) != getdate(bank_transaction.date)):
-						payment_doc.db_set("clearance_date", bank_transaction.date)
-						logger.info("Set clearance date for Payment Entry %s to %s", payment_doc.name, bank_transaction.date)
+				if payment_entry.payment_document in ("Payment Entry", "Journal Entry"):
+					key = payment_entry.payment_document, payment_entry.payment_entry
+					date = dates.get(key)
+					if date and payment_doc.clearance_date != date:
+						payment_doc.db_set("clearance_date", date)
 						clearance_date_set = True
-				
-				elif payment_entry.payment_document == "Journal Entry":
-					# Handle journal entry clearance
-					clear_journal_entry(payment_doc.name)
-					clearance_date_set = True
-				
+
 				elif payment_entry.payment_document == "Sales Invoice":
 					# Handle Sales Invoice - set clearance date on Sales Invoice Payment child table
 					for sales_payment in payment_doc.payments:
@@ -2875,126 +2686,4 @@ def validate_single_bank_transaction(bank_transaction_name):
 	except Exception as e:
 		logger.error("Error validating bank transaction %s: %s", bank_transaction_name, str(e), exc_info=True)
 		frappe.db.rollback()
-		raise
-
-
-def validate_payment_entry_clearance(bank_transaction, payment_entry, payment_doc, bank_gl_account):
-	"""
-	Validate whether a payment entry should have its clearance date set
-	Based on payment type, direction, and allocated vs payment amounts
-	"""
-	try:
-		# Get the payment amount based on payment type and bank account
-		if payment_doc.payment_type == "Receive" and payment_doc.paid_to == bank_gl_account:
-			payment_amount = payment_doc.received_amount
-		elif payment_doc.payment_type == "Pay" and payment_doc.paid_from == bank_gl_account:
-			payment_amount = payment_doc.paid_amount
-		else:
-			return False
-		
-		# Check if allocated amount matches payment amount and direction
-		if bank_transaction.deposit > 0.0:
-			# Bank deposit (money coming in)
-			if payment_doc.payment_type == "Receive" and (payment_entry.allocated_amount == payment_amount or payment_entry.allocated_amount == -payment_amount):
-				# For Receive transactions with deposits, handle both positive and negative allocated amounts
-				# Positive: normal receipt coming in
-				# Negative: purchase return/refund coming in (allocated amount is negative but payment amount is positive)
-				return True
-			elif payment_doc.payment_type == "Pay" and payment_entry.allocated_amount == -payment_amount:
-				return True
-		else:
-			# Bank withdrawal (money going out)  
-			if payment_doc.payment_type == "Receive" and payment_entry.allocated_amount == -payment_amount:
-				return True
-			elif payment_doc.payment_type == "Pay" and (payment_entry.allocated_amount == payment_amount or payment_entry.allocated_amount == -payment_amount):
-				# For Pay transactions with withdrawals, handle both positive and negative allocated amounts
-				# Positive: normal payment going out
-				# Negative: sales return/refund going out (allocated amount is negative but payment amount is positive)
-				return True
-		
-		return False
-		
-	except Exception as e:
-		logger.error("Error validating payment entry clearance for %s: %s", payment_doc.name, str(e), exc_info=True)
-		return False
-
-
-
-
-def clear_journal_entry(journal_entry_name):
-	# First we need to get the allocations for this payment entry in the bank transactions	
-	try:
-		bt_payments = frappe.db.sql(
-			"""
-			select 
-						bt.date,
-						ba.account,
-						IF(bt.deposit > 0.0, btp.allocated_amount, -btp.allocated_amount) as allocated_amount
-				from `tabBank Transaction` as bt
-						inner join `tabBank Account` as ba on bt.bank_account = ba.name 
-						inner join `tabBank Transaction Payments` as btp on bt.name = btp.parent
-				where btp.payment_document = "Journal Entry"
-							and btp.payment_entry = %(journal_entry)s
-							and bt.docstatus = 1
-				order by bt.date asc
-			""",
-			{
-				"journal_entry": journal_entry_name
-			},
-			as_dict=True
-		)
-		
-		journal_entry = frappe.get_doc("Journal Entry", journal_entry_name)
-		clearance_status = {}
-		clearance_date = None
-		skip = False
-		for acc in journal_entry.accounts:
-			account_type = frappe.get_value("Account", acc.account, "account_type")
-			if account_type != "Bank":
-				continue
-
-			# check if the account is a bank account for do the reconciliation
-			bank_account = frappe.db.count("Bank Account", {"account": acc.account, "company": journal_entry.company})
-			if bank_account == 0:
-				logger.warning("Bank reconciliation is not enabled for account %s in %s. Skipping...", acc.account, journal_entry_name)
-				continue
-
-			if acc.account in clearance_status:
-				logger.warn("Account %s found twice in the same journal entry. Skipping...", acc.account)
-				skip = True
-				break
-
-			clearance_status[acc.account] = False
-
-			allocated_amount = 0.0
-			for bt in bt_payments:
-				if bt.account == acc.account:
-					allocated_amount += bt.allocated_amount
-					if not clearance_date or getdate(bt.date) > getdate(clearance_date):
-						clearance_date = bt.date
-
-			if acc.debit_in_account_currency > 0 and allocated_amount == acc.debit_in_account_currency:
-				clearance_status[acc.account] = True
-			elif acc.credit_in_account_currency > 0 and allocated_amount == -acc.credit_in_account_currency:
-				clearance_status[acc.account] = True
-		
-		if skip:
-			logger.info("Skipping journal entry %s", journal_entry_name)
-			return
-		
-		if all(clearance_status.values()):
-			if not journal_entry.clearance_date or getdate(journal_entry.clearance_date) != getdate(clearance_date):
-				logger.info("Clearing Journal entry %s: %s", journal_entry.name, clearance_date)
-				frappe.db.set_value("Journal Entry", journal_entry.name, "clearance_date", clearance_date)
-			else:
-				logger.info("Journal entry %s is already cleared", journal_entry.name)
-		elif journal_entry.clearance_date:
-				logger.info("Resetting clearance date for %s: %s", journal_entry.name, clearance_date)
-				frappe.db.set_value("Journal Entry", journal_entry.name, "clearance_date", None)
-		else:
-			logger.info("Some accounts are not cleared for %s: %s", journal_entry_name, clearance_date)
-			logger.info("Allocated amounts %s", bt_payments)
-			
-	except Exception as e:
-		logger.error("Error clearing journal entry %s: %s", journal_entry_name, str(e), exc_info=True)
 		raise
