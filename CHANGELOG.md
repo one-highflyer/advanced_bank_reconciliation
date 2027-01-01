@@ -1,3 +1,10 @@
+## [15.0.1](https://github.com/one-highflyer/advanced_bank_reconciliation/compare/v15.0.0...v15.0.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* preserve statement dates and clear stale bank selections in Desk ([5fdbcb0](https://github.com/one-highflyer/advanced_bank_reconciliation/commit/5fdbcb0d313c32464fa882c37fd4f5d961b12614))
+
 ## [15.0.0](https://github.com/one-highflyer/advanced_bank_reconciliation/compare/v1.11.1...v15.0.0)
 
 Version numbers now follow the ERPNext v15 series. The previous release was 1.11.1.
