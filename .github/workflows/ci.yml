@@ -26,6 +26,8 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
+      - name: Test Desk bank controls
+        run: node --test frontend_tests/desk_*.test.cjs
       - run: npm ci --ignore-scripts --prefix .github/release-tools
       - run: npm test --prefix .github/release-tools
 

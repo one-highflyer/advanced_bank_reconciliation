@@ -249,8 +249,10 @@ def get_accounting_dimensions_for_dialog():
 
 
 @frappe.whitelist()
-def get_bank_transactions(bank_account, from_date=None, to_date=None):
-	assert_bank_account_access(bank_account)
+def get_bank_transactions(bank_account, from_date=None, to_date=None, company=None):
+	bank = assert_bank_account_access(bank_account)
+	if company and bank.company != company:
+		frappe.throw(_("The bank account belongs to another company."), frappe.PermissionError)
 	frappe.has_permission("Bank Transaction", "read", throw=True)
 	filters = []
 	filters.append(["bank_account", "=", bank_account])
@@ -698,6 +700,12 @@ def create_payment_entry_bts(
 	return reconcile_vouchers(bank_transaction_name, vouchers)
 
 
+def _valid_date_range(start, end):
+	start = getdate(start) if start else None
+	end = getdate(end) if end else None
+	return bool(start and end and start <= end)
+
+
 @frappe.whitelist()
 def auto_reconcile_vouchers(
 	bank_account,
@@ -706,9 +714,17 @@ def auto_reconcile_vouchers(
 	filter_by_reference_date=None,
 	from_reference_date=None,
 	to_reference_date=None,
+	company=None,
 ):
 	frappe.has_permission("Bank Transaction", "write", throw=True)
-	bank_transactions = get_bank_transactions(bank_account, from_date=from_date, to_date=to_date)
+	# Reference dates limit vouchers, not the bank transactions selected for matching.
+	if (cint(filter_by_reference_date) or (from_date and to_date)) and not _valid_date_range(from_date, to_date):
+		frappe.throw(_("Select a valid bank statement date range."))
+	if cint(filter_by_reference_date) and not _valid_date_range(
+		from_reference_date or from_date, to_reference_date or to_date
+	):
+		frappe.throw(_("Select a valid reference date range."))
+	bank_transactions = get_bank_transactions(bank_account, from_date=from_date, to_date=to_date, company=company)
 
 	if len(bank_transactions) > 10:
 		for bank_transaction_batch in create_batch(bank_transactions, 1000):

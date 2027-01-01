@@ -270,10 +270,16 @@ def normalize_mapping_for_headers(mapping, data_headers):
     return mapping
 
 
+def _check_selected_company(mapping, bank_account):
+    if mapping.get("company") and mapping["company"] != bank_account.company:
+        frappe.throw(_("The bank account belongs to another company. Select the bank account again."))
+
+
 def build_table(mapping, data_headers, data_body):
     from advanced_bank_reconciliation.api.statement_import import _account_context
 
     bank_account, currency, is_credit_card = _account_context(mapping.get("bank_account"))
+    _check_selected_company(mapping, bank_account)
     tbl = []
     tbl_header = [
         "Date",
@@ -488,6 +494,7 @@ def publish_records(data_import, importer_data=None, confirmed_duplicate_rows=No
         frappe.throw(_("Map the statement columns again before importing."))
     mapping = parse_json_if_required(importer_data)
     account, currency, is_credit_card = _account_context(dataset[0][5], for_update=True)
+    _check_selected_company(mapping, account)
     if mapping.get("bank_account", account.name) != account.name or any(
         row[5] != account.name or row[6] != currency for row in dataset
     ):

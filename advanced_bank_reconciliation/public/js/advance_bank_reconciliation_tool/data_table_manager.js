@@ -16,6 +16,14 @@ nexwave.accounts.bank_reconciliation.DataTableManager = class DataTableManager {
 		this.make_reconciled_dt();
 	}
 
+	destroy() {
+		this.destroyed = true;
+		// Ignore a pending Actions response for the previous bank.
+		this.dialog_manager.bank_transaction_name = null;
+		this.datatable?.destroy();
+		this.reconciled_datatable?.destroy();
+	}
+
 	make_dt() {
 		var me = this;
 		frappe.call({
@@ -26,6 +34,7 @@ nexwave.accounts.bank_reconciliation.DataTableManager = class DataTableManager {
 				to_date: this.bank_statement_to_date,
 			},
 			callback: function (response) {
+				if (me.destroyed) return;
 				me.format_data(response.message);
 				me.get_dt_columns();
 				me.get_datatable();
@@ -44,6 +53,7 @@ nexwave.accounts.bank_reconciliation.DataTableManager = class DataTableManager {
 				to_date: this.bank_statement_to_date,
 			},
 			callback: function (response) {
+				if (me.destroyed) return;
 				const transactions = response.message;
 
 				me.reconciled_transactions = [];
