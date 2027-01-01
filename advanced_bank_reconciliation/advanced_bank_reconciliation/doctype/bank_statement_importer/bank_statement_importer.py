@@ -469,7 +469,7 @@ def get_last_transaction(bank_account):
     last_transaction = frappe.get_list(
         "Bank Transaction",
         filters={"bank_account": bank_account, "docstatus": 1},
-        fields=["date", "deposit", "withdrawal"],
+        fields=["date", "deposit", "withdrawal", "currency"],
         order_by="date desc, creation desc",
         limit_page_length=1,
     )

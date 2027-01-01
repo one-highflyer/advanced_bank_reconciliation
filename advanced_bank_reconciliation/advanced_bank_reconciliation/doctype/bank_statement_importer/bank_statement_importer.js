@@ -54,7 +54,7 @@ frappe.ui.form.on('Bank Statement Importer', {
 				if (last_transaction) {
 					const amount = last_transaction.deposit || last_transaction.withdrawal;
 					const transactionType = last_transaction.deposit ? __("Deposit") : __("Withdrawal");
-					html = `<div class="text-danger py-2">Last Transaction: ${format_currency(amount)} ${transactionType} on ${last_transaction.date}</div>`;
+					html = `<div class="text-danger py-2">Last Transaction: ${format_currency(amount, last_transaction.currency)} ${transactionType} on ${last_transaction.date}</div>`;
 				} else {
 					html = `<div class="py-2">${__("No previous transactions found")}</div>`;
 				}
@@ -408,7 +408,7 @@ frappe.ui.form.on('Bank Statement Importer', {
 						indicator: 'green',
 						message: __('Bank statement uploaded successfully')
 					});
-					frm.trigger("reset");
+					frm.trigger("bank_account");
 				} else {
 					frappe.msgprint({
 						title: __('Error'),

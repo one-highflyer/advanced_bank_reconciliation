@@ -207,6 +207,8 @@ class TestDeskStatementImport(FrappeTestCase):
                 mapping = dict(self.mapping, save_mapping_for_future_use=True)
                 table = self.table([nowdate(), 10, "Deposit", reference])
                 self.assertTrue(publish_records(frappe.as_json(table), mapping))
+                latest = get_last_transaction(self.account)
+                self.assertEqual(latest.currency, context["currency"])
         self.assertEqual(frappe.db.get_value("Bank", self.bank, "bank_statement_date_format"), "d/m/Y")
 
     def test_private_file_access_checked_before_parsing_statement(self):
