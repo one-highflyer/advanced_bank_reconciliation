@@ -15,7 +15,7 @@ def allocation_limit(transaction, selected):
 
 
 def get_bank_amounts(vouchers):
-    """Return signed amounts in each bank account's currency, grouped by voucher."""
+    """Return signed bank amounts. Journals only require ledgers linked to a Bank Account."""
     if not vouchers:
         return {}
 
@@ -28,6 +28,10 @@ def get_bank_amounts(vouchers):
         JOIN `tabAccount` a ON a.name = gl.account
         WHERE gl.is_cancelled = 0 AND a.account_type = 'Bank'
             AND (gl.voucher_type, gl.voucher_no) IN %(vouchers)s
+            AND (gl.voucher_type <> 'Journal Entry' OR EXISTS (
+                SELECT 1 FROM `tabBank Account` ba
+                WHERE ba.account = gl.account AND ba.company = gl.company
+            ))
         GROUP BY gl.voucher_type, gl.voucher_no, gl.account
         """,
         {"vouchers": vouchers},

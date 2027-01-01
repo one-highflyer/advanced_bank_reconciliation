@@ -6,7 +6,11 @@ import frappe
 from frappe.tests.utils import FrappeTestCase
 from frappe.utils import add_days, getdate, nowdate
 
-from ..advance_bank_reconciliation_tool import reconcile_vouchers, start_auto_reconcile
+from ..advance_bank_reconciliation_tool import (
+    reconcile_vouchers,
+    start_auto_reconcile,
+    validate_bank_transactions,
+)
 from .fixtures import (
     TEST_BANK_GL_ACCOUNT,
     TEST_COMPANY,
@@ -25,7 +29,7 @@ class TestBankAllocations(FrappeTestCase):
             "Account", {"company": TEST_COMPANY, "root_type": "Expense", "is_group": 0}
         )
 
-    def journal(self, *amounts, reference=None):
+    def journal(self, *amounts, reference=None, balancing_account=None):
         bank_rows = [
             {
                 "account": TEST_BANK_GL_ACCOUNT,
@@ -36,7 +40,7 @@ class TestBankAllocations(FrappeTestCase):
         ]
         total = sum(amounts)
         bank_rows.append({
-            "account": self.expense,
+            "account": balancing_account or self.expense,
             "debit_in_account_currency": max(-total, 0),
             "credit_in_account_currency": max(total, 0),
         })
@@ -73,6 +77,40 @@ class TestBankAllocations(FrappeTestCase):
         self.assertFalse(refund.reload().clearance_date)
         self.assertEqual(deposit.reload().allocated_amount, 60)
         self.assertEqual(receipt.reload().clearance_date, getdate())
+
+    def test_journal_ignores_a_bank_ledger_without_a_bank_account(self):
+        ledger = frappe.get_doc({
+            "doctype": "Account",
+            "company": TEST_COMPANY,
+            "account_name": "Journal Clearing",
+            "account_type": "Bank",
+            "parent_account": frappe.db.get_value("Account", TEST_BANK_GL_ACCOUNT, "parent_account"),
+        }).insert()
+        self.assertFalse(frappe.db.exists("Bank Account", {"account": ledger.name}))
+        journal = self.journal(100, balancing_account=ledger.name)
+        first = create_test_bank_transaction(self.bank, deposit=40)
+        self.match(first, (journal, 40))
+        self.assertFalse(journal.reload().clearance_date)
+        last = create_test_bank_transaction(self.bank, deposit=60)
+        self.match(last, (journal, 60))
+        self.assertEqual(journal.reload().clearance_date, getdate())
+
+        journal.db_set("clearance_date", None)
+        validate_bank_transactions(nowdate(), nowdate(), TEST_COMPANY, self.bank)
+        self.assertEqual(journal.reload().clearance_date, getdate())
+        last.reload().cancel()
+        self.assertFalse(journal.reload().clearance_date)
+
+    def test_journal_requires_every_linked_bank_account(self):
+        other = ensure_bank_account_for_company(TEST_COMPANY)
+        ledger = frappe.db.get_value("Bank Account", other, "account")
+        journal = self.journal(100, balancing_account=ledger)
+        deposit = create_test_bank_transaction(self.bank, deposit=100)
+        self.match(deposit, (journal, 100))
+        self.assertFalse(journal.reload().clearance_date)
+        withdrawal = create_test_bank_transaction(other, withdrawal=100, date=add_days(nowdate(), -1))
+        self.match(withdrawal, (journal, 100))
+        self.assertEqual(journal.reload().clearance_date, getdate())
 
     def test_wrong_sign_and_duplicate_selection_cannot_clear_a_journal(self):
         journal = self.journal(100)
