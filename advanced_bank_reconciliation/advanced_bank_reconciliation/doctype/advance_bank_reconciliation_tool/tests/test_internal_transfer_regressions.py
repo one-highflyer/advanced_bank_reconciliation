@@ -50,6 +50,7 @@ class TestInternalTransferRegressions(FrappeTestCase):
 	def test_exact_match_uses_remaining_bank_leg_amount(self):
 		transaction = SimpleNamespace(
 			bank_account="Source Bank Account",
+			deposit=0,
 			unallocated_amount=60,
 			precision=lambda fieldname: 2,
 		)
@@ -69,14 +70,18 @@ class TestInternalTransferRegressions(FrappeTestCase):
 		)
 
 		with (
-			patch(f"{TOOL_MODULE}.frappe.get_doc", return_value=transaction),
+			patch(f"{TOOL_MODULE}.assert_bank_transaction_access", return_value=transaction),
 			patch(
-				f"{TOOL_MODULE}.frappe.db.get_values",
-				return_value=[frappe._dict(account="Source Bank", company="Test Company")],
+				f"{TOOL_MODULE}.frappe.get_cached_doc",
+				return_value=frappe._dict(account="Source Bank", company="Test Company"),
 			),
 			patch(f"{TOOL_MODULE}.check_matching", return_value=[voucher]),
 			patch(
-				f"{TOOL_MODULE}.get_total_allocated_amount",
+				f"{TOOL_MODULE}.get_bank_amounts",
+				return_value={("Payment Entry", "PE-PARTIAL-TRANSFER"): {"Source Bank": -100}},
+			),
+			patch(
+				f"{TOOL_MODULE}.get_consumed_allocations",
 				return_value={
 					("Payment Entry", "PE-PARTIAL-TRANSFER"): {
 						"Source Bank": {"total": 40}

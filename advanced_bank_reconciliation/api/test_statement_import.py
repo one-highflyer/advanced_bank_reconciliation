@@ -597,6 +597,27 @@ class TestStatementFileValidation(unittest.TestCase):
         self.assertEqual(central[0][2:], ["Caf\u00e9 \u0141", "REF\u0141"])
         self.assertNotEqual(western_hash, central_hash)
 
+    def test_desk_import_uses_legacy_csv_encoding_order(self):
+        from advanced_bank_reconciliation.advanced_bank_reconciliation.doctype.bank_statement_importer.bank_statement_importer import (
+            start_import,
+        )
+
+        self._patch("_account_context", return_value=(Mock(), "USD", False))
+        self._patch("_bank_mapping", return_value=(None, {}))
+        with patch.object(frappe, "db", Mock()) as db:
+            db.get_value.return_value = self.doc.name
+            for encoding, description in (
+                ("utf-8", "Café"),
+                ("windows-1250", "Łódź"),
+                ("windows-1252", "Fee ƒ"),
+            ):
+                with self.subTest(encoding=encoding):
+                    self.path.write_bytes(
+                        f"Date,Amount,Description\n2026-11-05,5,{description}\n".encode(encoding)
+                    )
+                    result = start_import(self.doc.file_url, "_Test Bank Account")
+                    self.assertEqual(result["body"][0][2], description)
+
     def test_csv_supports_utf8_bom_and_rejects_unknown_encodings(self):
         self.path.write_text(
             '"Date",Amount,Description,Reference\n', encoding="utf-8-sig"

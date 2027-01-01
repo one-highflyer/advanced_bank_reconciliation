@@ -1,14 +1,22 @@
 # Copyright (c) 2024, High Flyer and Contributors
 # See license.txt
 
-import json
 from datetime import date
-from unittest.mock import patch
 
 import frappe
 from frappe.tests.utils import FrappeTestCase
+from frappe.utils import nowdate
+
+from advanced_bank_reconciliation.api import statement_import
+from advanced_bank_reconciliation.advanced_bank_reconciliation.doctype.advance_bank_reconciliation_tool.tests.fixtures import (
+    create_test_bank_transaction,
+    setup_abr_test_data,
+)
 
 from advanced_bank_reconciliation.advanced_bank_reconciliation.doctype.bank_statement_importer.bank_statement_importer import (
+    build_table,
+    form_start_import,
+    get_last_transaction,
     get_selected_bank_mapping,
     is_truthy,
     normalize_mapping_for_headers,
@@ -19,52 +27,6 @@ from advanced_bank_reconciliation.advanced_bank_reconciliation.doctype.bank_stat
 
 
 class TestBankStatementImporter(FrappeTestCase):
-    def test_publish_records_converts_numeric_reference_to_text(self):
-        class FakeBankTransaction:
-            def update(self, values):
-                self.__dict__.update(values)
-
-            def insert(self):
-                pass
-
-            def submit(self):
-                pass
-
-        transaction = FakeBankTransaction()
-        dataset = [
-            [
-                "Date",
-                "Deposit",
-                "Withdrawal",
-                "Description",
-                "Reference Number",
-                "Bank Account",
-                "Currency",
-                "Is Duplicated",
-            ],
-            [
-                "2026-08-01",
-                100,
-                0,
-                "Deposit",
-                123,
-                "_Test Bank Account",
-                "NZD",
-                0,
-            ],
-        ]
-
-        with (
-            patch.object(frappe, "new_doc", return_value=transaction),
-            patch(
-                "advanced_bank_reconciliation.advanced_bank_reconciliation.doctype.bank_statement_importer.bank_statement_importer.flip_amount_for_credit_card"
-            ),
-        ):
-            success = publish_records(json.dumps(dataset))
-
-        self.assertTrue(success)
-        self.assertEqual(transaction.reference_number, "123")
-
     def test_date_parser(self):
         expected_date = date(2024, 5, 9)
 
@@ -159,3 +121,120 @@ class TestBankStatementImporter(FrappeTestCase):
 
     def convert_date(self, date_str, date_format):
         return parse_date(date_str, date_format)
+
+class TestDeskStatementImport(FrappeTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.account = setup_abr_test_data()
+        cls.bank = frappe.db.get_value("Bank Account", cls.account, "bank")
+        cls.mapping = {
+            "bank_account": cls.account, "date_select": "Date", "date_format": "Y-m-d",
+            "same_amount_field": 1, "amount_select": "Amount", "positive_field": "Deposit",
+            "description_select": "Details", "reference_number_select": "Reference",
+        }
+        cls.headers = ["Date", "Amount", "Details", "Reference"]
+        cls.users = {}
+        for role in ("Accounts User", "Accounts Manager", "Purchase Manager", "Sales User"):
+            user = frappe.get_doc({
+                "doctype": "User", "email": "statement-" + role.lower().replace(" ", "-") + "@example.invalid",
+                "first_name": "Statement", "send_welcome_email": 0, "roles": [{"role": role}],
+            }).insert()
+            cls.users[role] = user.name
+
+    def setUp(self):
+        frappe.db.savepoint("import_test")
+        self.addCleanup(frappe.db.rollback, save_point="import_test")
+
+    def table(self, *rows):
+        return build_table(self.mapping, self.headers, list(rows))
+
+    def test_publish_records_converts_numeric_reference_to_text(self):
+        table = self.table([nowdate(), 100, "Numeric reference", 123])
+        self.assertTrue(publish_records(frappe.as_json(table)))
+        self.assertEqual(
+            frappe.db.get_value("Bank Transaction", {
+                "bank_account": self.account, "description": "Numeric reference",
+            }, "reference_number"),
+            "123",
+        )
+
+    def test_duplicate_checks_continue_after_new_rows_and_require_confirmation(self):
+        new = [nowdate(), 25, "Card receipt", "Card"]
+        fee = [nowdate(), -5, "Statement fee", "Fee"]
+        create_test_bank_transaction(self.account, withdrawal=5, description=fee[2], reference_number=fee[3])
+        table = self.table(new, fee, new)
+        self.assertEqual([row[7] for row in table[1:]], [0, 1, 1])
+        table[2][7] = 0  # The server must check the actual statement again.
+        count = frappe.db.count("Bank Transaction", {"bank_account": self.account})
+        with self.assertRaises(frappe.ValidationError):
+            publish_records(frappe.as_json(table), confirmed_duplicate_rows=[2])
+        self.assertEqual(frappe.db.count("Bank Transaction", {"bank_account": self.account}), count)
+        self.assertTrue(publish_records(frappe.as_json(table), confirmed_duplicate_rows=[1, 2]))
+
+    def test_credit_card_duplicate_matches_posted_direction(self):
+        frappe.db.set_value("Bank Account", self.account, "is_credit_card", 1)
+        row = [nowdate(), 40, "Card charge", "Charge"]
+        table = self.table(row)
+        self.assertTrue(publish_records(frappe.as_json(table)))
+        self.assertEqual(self.table(row)[1][7], 1)
+
+    def test_bank_account_switch_cannot_reuse_another_preview(self):
+        table = self.table([nowdate(), 50, "Bank deposit", "Deposit"])
+        with self.assertRaises(frappe.ValidationError):
+            publish_records(frappe.as_json(table), {"bank_account": "Changed account"})
+
+    def test_users_without_bank_transaction_access_cannot_read_or_import(self):
+        row = [nowdate(), 50, "Deposit", "Sale"]
+        table = self.table(row)
+        for role in ("Purchase Manager", "Sales User"):
+            with self.subTest(role=role), self.set_user(self.users[role]):
+                with self.assertRaises(frappe.PermissionError):
+                    get_last_transaction(self.account)
+                with self.assertRaises(frappe.PermissionError):
+                    self.table(row)
+                with self.assertRaises(frappe.PermissionError):
+                    publish_records(frappe.as_json(table))
+
+    def test_accounting_roles_can_import_without_reading_or_saving_bank_settings(self):
+        frappe.db.set_value("Bank", self.bank, "bank_statement_date_format", "d/m/Y")
+        for role in ("Accounts User", "Accounts Manager"):
+            reference = "Deposit " + role
+            with self.subTest(role=role), self.set_user(self.users[role]):
+                context = statement_import.get_import_context(self.account)
+                self.assertFalse(context["can_save_mapping"])
+                self.assertEqual(context["bank_mapping"], {"date_format": "Auto"})
+                mapping = dict(self.mapping, save_mapping_for_future_use=True)
+                table = self.table([nowdate(), 10, "Deposit", reference])
+                self.assertTrue(publish_records(frappe.as_json(table), mapping))
+        self.assertEqual(frappe.db.get_value("Bank", self.bank, "bank_statement_date_format"), "d/m/Y")
+
+    def test_private_file_access_checked_before_parsing_statement(self):
+        uploaded = frappe.get_doc({
+            "doctype": "File", "file_name": "Statement.csv", "is_private": 1,
+            "content": f"Date,Amount,Details,Reference\n{nowdate()},20,Transfer,Sale\n".encode(),
+        }).insert()
+        with self.set_user(self.users["Accounts User"]), self.assertRaises(frappe.PermissionError):
+            form_start_import(uploaded.file_url, self.account)
+        mapped = form_start_import(uploaded.file_url, self.account)
+        self.assertEqual(mapped["header"], self.headers)
+
+    def test_bank_rec_import_uses_owned_file_without_bank_permissions(self):
+        with self.set_user(self.users["Accounts User"]):
+            self.assertFalse(frappe.has_permission("Bank", "read"))
+            uploaded = frappe.get_doc({
+                "doctype": "File", "file_name": "Deposits.csv", "is_private": 1,
+                "content": f"Date,Amount,Details,Reference\n{nowdate()},50,Receipt,Sale\n".encode(),
+            }).insert()
+            prepared = statement_import.prepare_statement(self.account, uploaded.name)
+            self.assertEqual(prepared["headers"], self.headers)
+            mapping = dict(self.mapping, save_mapping_for_future_use=True)
+            preview = statement_import.preview_statement(self.account, uploaded.name, mapping)
+            self.assertEqual(preview["summary"]["ready"], 1)
+            result = statement_import.import_statement(
+                self.account, uploaded.name, mapping, [0], preview["file_hash"], preview["account_revision"]
+            )
+            self.assertEqual(result["imported_count"], 1)
+            self.assertFalse(result["mapping_saved"])
+            self.assertTrue(result["warnings"])
+            self.assertFalse(frappe.has_permission("Bank", "read"))

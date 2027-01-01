@@ -114,7 +114,7 @@ def assert_bank_account_access(bank_account, user=None, *, for_update=False):
 	user = user or frappe.session.user
 	require_bank_rec_permission(user)
 
-	if not bank_account:
+	if not isinstance(bank_account, str) or not bank_account.strip():
 		raise frappe.PermissionError(_("Bank Account is required."))
 
 	doc = frappe.get_doc("Bank Account", bank_account, for_update=for_update)
@@ -127,7 +127,7 @@ def assert_bank_transaction_access(bank_transaction_name, bank_account=None, use
 	user = user or frappe.session.user
 	require_bank_rec_permission(user)
 
-	if not bank_transaction_name:
+	if not isinstance(bank_transaction_name, str) or not bank_transaction_name.strip():
 		raise frappe.PermissionError(_("Bank Transaction is required."))
 
 	doc = frappe.get_doc("Bank Transaction", bank_transaction_name)
@@ -149,9 +149,9 @@ def assert_voucher_access(voucher_type, voucher_name, user=None, ptype="read"):
 	user = user or frappe.session.user
 	require_bank_rec_permission(user)
 
-	if voucher_type not in ALLOWED_VOUCHER_DOCTYPES:
+	if not isinstance(voucher_type, str) or voucher_type not in ALLOWED_VOUCHER_DOCTYPES:
 		raise frappe.PermissionError(_("Voucher type {0} is not supported.").format(voucher_type))
-	if not voucher_name:
+	if not isinstance(voucher_name, str) or not voucher_name.strip():
 		raise frappe.PermissionError(_("Voucher name is required."))
 
 	doc = frappe.get_doc(voucher_type, voucher_name)

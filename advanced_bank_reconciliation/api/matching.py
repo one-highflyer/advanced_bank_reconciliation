@@ -1,10 +1,13 @@
 import json
+import math
 
 import frappe
 from frappe import _
 from frappe.utils import add_days, flt, getdate
 
 from advanced_bank_reconciliation.advanced_bank_reconciliation.doctype.advance_bank_reconciliation_tool.advance_bank_reconciliation_tool import (
+	_payment_allocation,
+	_payment_type,
 	create_payment_entries_for_invoices,
 	get_linked_payments,
 	reconcile_vouchers,
@@ -13,6 +16,7 @@ from advanced_bank_reconciliation.advanced_bank_reconciliation.overrides.bank_tr
 	validate_internal_transfer_selection,
 )
 from advanced_bank_reconciliation.api.bank_rec import _transaction_to_dto
+from advanced_bank_reconciliation.utils.bank_allocations import allocation_limit
 from advanced_bank_reconciliation.api.permission import (
 	assert_party_access,
 	assert_bank_transaction_access,
@@ -73,7 +77,7 @@ def _candidate_reasons(candidate, transaction):
 	reasons = []
 	if candidate["reference_number"] and candidate["reference_number"] == transaction.reference_number:
 		reasons.append("Reference")
-	if abs(flt(candidate["amount"])) == abs(flt(transaction.unallocated_amount)):
+	if abs(flt(candidate["amount"])) == allocation_limit(transaction, candidate["amount"]):
 		reasons.append("Amount")
 	if (
 		candidate["party_type"]
@@ -134,16 +138,18 @@ def _normalise_vouchers(vouchers):
 	normalised = []
 	seen_keys = set()
 	for row in vouchers:
+		if not isinstance(row, dict):
+			frappe.throw(_("Invalid match selection."))
 		voucher_type = row.get("voucher_type") or row.get("payment_doctype")
 		source_type = row.get("source_type") or voucher_type
 		voucher_type = _normalise_voucher_type(voucher_type)
 		voucher_name = row.get("voucher_name") or row.get("payment_name")
 		amount = flt(row.get("amount"))
 
-		if not voucher_type or not voucher_name:
+		if not all(isinstance(value, str) and value.strip() for value in (voucher_type, source_type, voucher_name)):
 			frappe.throw(_("Each selected match must include a voucher type and name."))
-		if amount <= 0:
-			frappe.throw(_("Each selected match must include a positive amount."))
+		if not math.isfinite(amount) or not amount or (amount < 0 and source_type in UNPAID_INVOICE_SOURCE_TYPES):
+			frappe.throw(_("Enter a valid non-zero amount for each selected match."))
 		if (
 			source_type in UNPAID_INVOICE_SOURCE_TYPES
 			and UNPAID_INVOICE_SOURCE_TYPES[source_type] != voucher_type
@@ -206,6 +212,8 @@ def _prepare_reconciliation_vouchers(transaction, vouchers):
 		source_type = row["source_type"]
 		outstanding_amount = flt(voucher_doc.get("outstanding_amount"))
 
+		if voucher_doc.company != transaction.company:
+			frappe.throw(_("Select a voucher from the same company as the bank transaction."))
 		if source_type not in UNPAID_INVOICE_SOURCE_TYPES:
 			regular_vouchers.append(
 				{
@@ -232,6 +240,19 @@ def _prepare_reconciliation_vouchers(transaction, vouchers):
 				"allocated_amount": allocated_amount,
 			}
 		)
+
+	# Check the signed bank total before any invoices are paid.
+	precision = transaction.precision("allocated_amount", "payment_entries")
+	total = sum(flt(row["amount"], precision) for row in regular_vouchers)
+	for invoice in unpaid_invoices:
+		amount = flt(invoice["allocated_amount"], precision)
+		payment_type = _payment_type(UNPAID_INVOICE_SOURCE_TYPES[invoice["doctype"]], amount)
+		total += _payment_allocation(transaction, payment_type, amount)
+	total = flt(total, precision)
+	if not total:
+		frappe.throw(_("The selected amounts cancel each other out."))
+	if abs(total) > flt(allocation_limit(transaction, total), precision):
+		frappe.throw(_("Selected amount exceeds the unallocated bank transaction amount."))
 
 	if unpaid_invoices:
 		created = create_payment_entries_for_invoices(
@@ -374,10 +395,6 @@ def _submit_match(bank_transaction_name, vouchers):
 		frappe.throw(_("One or more selected vouchers are already linked to this bank transaction."))
 
 	_resolve_internal_transfer_amounts(transaction, normalised_vouchers)
-	total = sum(abs(flt(row["amount"])) for row in normalised_vouchers)
-	if total - abs(flt(transaction.unallocated_amount)) > 0.01:
-		frappe.throw(_("Selected amount exceeds the unallocated bank transaction amount."))
-
 	reconciliation_vouchers = _prepare_reconciliation_vouchers(
 		transaction,
 		normalised_vouchers,

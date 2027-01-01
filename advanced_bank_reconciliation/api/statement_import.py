@@ -106,12 +106,18 @@ def _check_dimensions(rows, columns):
         )
 
 
-def _read_csv_rows(content, csv_encoding):
-    if not isinstance(csv_encoding, str) or csv_encoding not in CSV_ENCODINGS:
-        _fail("The CSV encoding is not supported.")
-    try:
-        decoded = content.decode(CSV_ENCODINGS[csv_encoding])
-    except UnicodeDecodeError:
+def _read_csv_rows(content, csv_encodings):
+    for encoding in csv_encodings:
+        if not isinstance(encoding, str) or encoding not in CSV_ENCODINGS:
+            _fail("The CSV encoding is not supported.")
+        try:
+            decoded = content.decode(CSV_ENCODINGS[encoding])
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        if len(csv_encodings) > 1:
+            _fail("This CSV cannot be read. Save it as UTF-8 and upload it again.")
         _fail(
             "This CSV cannot be read with the selected encoding. Choose a different CSV encoding."
         )
@@ -164,9 +170,9 @@ def _read_excel_rows(content, extension):
         workbook.close()
 
 
-def _read_content(content, extension, csv_encoding):
+def _read_content(content, extension, csv_encodings):
     source = (
-        _read_csv_rows(content, csv_encoding)
+        _read_csv_rows(content, csv_encodings)
         if extension == "csv"
         else _read_excel_rows(content, extension)
     )
@@ -237,7 +243,9 @@ def _bank_mapping(bank_account_doc):
     if not bank_account_doc.bank:
         return None, {"date_format": "Auto"}
     bank = frappe.get_doc("Bank", bank_account_doc.bank)
-    frappe.has_permission("Bank", "read", doc=bank, throw=True)
+    # A Bank Account can be used without access to the Bank's saved mapping.
+    if not frappe.has_permission("Bank", "read", doc=bank):
+        return None, {"date_format": "Auto"}
     mapping = {
         row.bank_transaction_field: row.file_field
         for row in (bank.get("bank_transaction_mapping") or [])
@@ -247,7 +255,7 @@ def _bank_mapping(bank_account_doc):
     return bank, mapping
 
 
-def _read_statement(file_id, csv_encoding="utf-8"):
+def _read_statement(file_id, csv_encoding="utf-8", *, fallback_encodings=()):
     if not isinstance(file_id, str) or not file_id:
         _fail("Select an uploaded statement file.")
     try:
@@ -294,7 +302,8 @@ def _read_statement(file_id, csv_encoding="utf-8"):
             content = uploaded.read(MAX_FILE_BYTES + 1)
         if len(content) > MAX_FILE_BYTES:
             _fail("The statement exceeds 10 MB. Split it into smaller files.")
-        data = _read_content(content, extension, csv_encoding)
+        csv_encodings = (csv_encoding, *fallback_encodings)
+        data = _read_content(content, extension, csv_encodings)
     except frappe.ValidationError:
         raise
     except Exception:
@@ -313,7 +322,7 @@ def _read_statement(file_id, csv_encoding="utf-8"):
     digest = hashlib.sha256()
     if extension == "csv":
         # The preview and retry must use the same encoding as the import.
-        digest.update(f"csv:{csv_encoding}\0".encode())
+        digest.update(f"csv:{','.join(csv_encodings)}\0".encode())
     digest.update(content)
     return headers, data[1:], digest.hexdigest()
 
@@ -667,11 +676,11 @@ def _mapping_save_state(bank_doc, mapping):
     if not mapping["save_mapping_for_future_use"]:
         return None, []
     bank, _saved_mapping = _bank_mapping(bank_doc)
-    if not bank:
+    if not bank and not bank_doc.bank:
         return None, [
             _("The mapping was not saved because this Bank Account has no linked Bank.")
         ]
-    if not frappe.has_permission("Bank", "write", doc=bank):
+    if not bank or not frappe.has_permission("Bank", "write", doc=bank):
         return None, [
             _(
                 "The mapping was not saved because you do not have Bank write permission."

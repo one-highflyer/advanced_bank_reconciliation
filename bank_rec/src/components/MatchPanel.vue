@@ -7,6 +7,7 @@ import type {
 } from "@/types/bankRec";
 import { deskRoute } from "@/utils/desk";
 import { formatDate, formatMoney } from "@/utils/format";
+import { isFullyAllocated, isOffset, planMatch } from "@/utils/matchAllocation";
 import EmptyState from "@/components/EmptyState.vue";
 import ErrorState from "@/components/ErrorState.vue";
 import LoadingState from "@/components/LoadingState.vue";
@@ -32,7 +33,7 @@ const emit = defineEmits<{
 }>();
 
 const selectedKeys = ref<string[]>([]);
-const amounts = ref<Record<string, number | string | null>>({});
+const amounts = ref<Record<string, string>>({});
 const search = ref("");
 
 const filteredCandidates = computed(() => {
@@ -48,68 +49,23 @@ const selectedCandidates = computed(() =>
   props.candidates.filter((candidate) => selectedKeys.value.includes(candidate.key))
 );
 
-function allocationAmount(candidate: MatchCandidate) {
-  if (candidate.is_internal_transfer) {
-    return transferAmounts.value[candidate.key] ??
-      Math.min(Math.abs(candidate.amount), allocatableAmount.value);
-  }
-  const value = amounts.value[candidate.key] ?? Math.abs(candidate.amount);
-  return Number(value);
-}
-
-const selectedTotal = computed(() =>
-  selectedCandidates.value.reduce((total, candidate) => {
-    const amount = allocationAmount(candidate);
-    return total + (Number.isFinite(amount) ? Math.abs(amount) : 0);
-  }, 0)
+const allocatableAmount = computed(() =>
+  Math.max(0, props.transaction?.unallocated_amount ?? 0)
 );
-
-const invalidSelectedCandidates = computed(() =>
-  selectedCandidates.value.filter((candidate) => {
-    const amount = allocationAmount(candidate);
-    return !Number.isFinite(amount) || amount <= 0;
-  })
+const plan = computed(() =>
+  planMatch(selectedCandidates.value, amounts.value, allocatableAmount.value, props.transaction)
 );
-
 const canSubmit = computed(
-  () => Boolean(selectedCandidates.value.length) && !invalidSelectedCandidates.value.length
+  () => Boolean(plan.value.vouchers.length) && !plan.value.error
 );
-
-const allocatableAmount = computed(() => {
-  if (!props.transaction) {
-    return 0;
-  }
-  const unallocated = Math.abs(Number(props.transaction.unallocated_amount || 0));
-  return unallocated || Math.abs(Number(props.transaction.amount || 0));
-});
-
-const transferAmounts = computed(() => {
-  let remaining = Math.max(
-    0,
-    allocatableAmount.value -
-      selectedCandidates.value
-        .filter((candidate) => !candidate.is_internal_transfer)
-        .reduce(
-          (total, candidate) =>
-            total + Math.abs(allocationAmount(candidate) || 0),
-          0,
-        ),
-  );
-  const result: Record<string, number> = {};
-  for (const candidate of selectedCandidates.value) {
-    if (!candidate.is_internal_transfer) continue;
-    result[candidate.key] = Math.min(Math.abs(candidate.amount), remaining);
-    remaining = Math.max(0, remaining - result[candidate.key]);
-  }
-  return result;
-});
-
 const fullyAllocated = computed(
-  () =>
-    Boolean(selectedCandidates.value.length) &&
-    allocatableAmount.value > 0 &&
-    Math.abs(selectedTotal.value - allocatableAmount.value) < 0.005
+  () => canSubmit.value && props.transaction && isFullyAllocated(props.transaction, plan.value.total)
 );
+
+function allocationAmount(candidate: MatchCandidate) {
+  return plan.value.amounts[candidate.key] ??
+    Math.min(Math.abs(candidate.amount), allocatableAmount.value);
+}
 
 function confidenceDotClass(confidence: MatchCandidate["confidence"]) {
   if (confidence === "high") {
@@ -173,21 +129,13 @@ function submit() {
     return;
   }
 
-  const vouchers = selectedCandidates.value.map((candidate) => ({
-    voucher_type: candidate.voucher_type,
-    source_type: candidate.source_type,
-    voucher_name: candidate.voucher_name,
-    amount: allocationAmount(candidate),
-  }));
-  emit("submit", vouchers);
+  emit("submit", plan.value.vouchers);
 }
 
 watch(
   () => props.candidates,
   (candidates) => {
-    amounts.value = Object.fromEntries(
-      candidates.map((candidate) => [candidate.key, Math.abs(candidate.amount)])
-    );
+    amounts.value = {};
 
     const topRank = Math.max(0, ...candidates.map((candidate) => candidate.rank));
     const topCandidates = candidates.filter(
@@ -278,6 +226,7 @@ watch(
                 <input
                   class="h-4 w-4 rounded border-bank-line text-bank-accent"
                   type="checkbox"
+                  :aria-label="`Select ${candidate.voucher_name}`"
                   :checked="selectedKeys.includes(candidate.key)"
                   @change="toggleCandidate(candidate, ($event.target as HTMLInputElement).checked)"
                 />
@@ -332,7 +281,7 @@ watch(
                 <input
                   :value="candidate.is_internal_transfer
                     ? allocationAmount(candidate)
-                    : (amounts[candidate.key] ?? Math.abs(candidate.amount))"
+                    : (amounts[candidate.key] ?? allocationAmount(candidate))"
                   :readonly="candidate.is_internal_transfer"
                   :aria-label="`Allocation for ${candidate.voucher_name}`"
                   @input="amounts[candidate.key] = ($event.target as HTMLInputElement).value"
@@ -343,6 +292,9 @@ watch(
                 />
                 <div v-if="candidate.is_internal_transfer" class="mt-1 text-xs text-bank-muted">
                   Automatic amount
+                </div>
+                <div v-else-if="isOffset(candidate, transaction.direction)" class="mt-1 text-xs text-bank-muted">
+                  Deducted from total
                 </div>
               </td>
             </tr>
@@ -361,7 +313,7 @@ watch(
             <span>
               Selected total:
               <span class="font-semibold tabular-nums text-bank-ink">
-                {{ formatMoney(selectedTotal, transaction.currency || currency) }}
+                {{ formatMoney(plan.total, transaction.currency || currency) }}
               </span>
             </span>
             <span
@@ -372,10 +324,11 @@ watch(
               Fully allocated
             </span>
             <span
-              v-if="invalidSelectedCandidates.length"
+              v-if="plan.error"
+              role="alert"
               class="font-medium text-ink-red-4"
             >
-              Enter positive allocation amounts.
+              {{ plan.error }}
             </span>
           </div>
           <Button

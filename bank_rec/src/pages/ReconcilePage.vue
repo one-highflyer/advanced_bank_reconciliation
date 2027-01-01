@@ -32,6 +32,13 @@ const panelButtons = [
 const hasBootError = computed(() => Boolean(store.errors.boot));
 const hasBankAccountError = computed(() => Boolean(store.errors.bankAccounts));
 const hasTransactionsError = computed(() => Boolean(store.errors.transactions));
+const matchTransaction = computed(() => {
+  // The list can omit the signed allocation from previous matches.
+  const context = store.selectedContext;
+  return context && context.transaction.name === store.selectedTransaction?.name
+    ? { ...context.transaction, linked_payments: context.linked_payments }
+    : store.selectedTransaction;
+});
 const pageLoading = computed(
   () => store.loading.boot || store.loading.bankAccounts
 );
@@ -154,6 +161,16 @@ async function createDraft(payload: Parameters<typeof store.createDraftVoucher>[
 
 onMounted(initialize);
 
+// Clear the previous selection before loading the next transaction's matches.
+watch(
+  () => store.selectedTransactionName,
+  () => {
+    store.matchCandidates = [];
+    store.errors.submitMatch = "";
+  },
+  { flush: "sync" }
+);
+
 watch(
   () => route.query.bank_transaction,
   async (value) => {
@@ -165,7 +182,6 @@ watch(
     store.selectedTransactionName = selected;
     if (!selected) {
       store.selectedContext = null;
-      store.matchCandidates = [];
       store.createDefaults = null;
       return;
     }
@@ -298,7 +314,7 @@ watch(
 
             <MatchPanel
               v-if="activePanel === 'match'"
-              :transaction="store.selectedTransaction"
+              :transaction="matchTransaction"
               :candidates="store.matchCandidates"
               :loading="store.loading.matchCandidates"
               :submitting="store.loading.submitMatch"

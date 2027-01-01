@@ -37,34 +37,17 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 			return;
 		}
 		this.bank_transaction_name = bank_transaction_name;
+		this.reset_datatable();
 		this.update_dt_cards = update_dt_cards;
 		frappe.call({
-			method: "frappe.client.get_value",
+			// Include existing payment rows when checking the final allocation direction.
+			method: "frappe.client.get",
 			args: {
 				doctype: "Bank Transaction",
-				filters: { name: this.bank_transaction_name },
-				fieldname: [
-					"date",
-					"deposit",
-					"withdrawal",
-					"currency",
-					"description",
-					"name",
-					"bank_account",
-					"company",
-					"reference_number",
-					"party_type",
-					"party",
-					"unallocated_amount",
-					"allocated_amount",
-					"transaction_type",
-					"custom_particulars",
-					"custom_code",
-					"bank_party_name",
-				],
+				name: this.bank_transaction_name,
 			},
 			callback: (r) => {
-				if (r.message) {
+				if (r.message && bank_transaction_name === this.bank_transaction_name) {
 					this.bank_transaction = r.message;
 					r.message.payment_entry = 1;
 					r.message.journal_entry = 1;
@@ -72,10 +55,6 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 					this.dialog.set_values(r.message);
 					this.copy_data_to_voucher();
 					this.dialog.show();
-					const me = this;
-					setTimeout(() => {
-						me.update_options();
-					}, 300);
 				}
 			},
 		});
@@ -97,7 +76,8 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 			return;
 		}
 
-		console.log("get_linked_payments", this.bank_transaction_name, document_types, this.from_date, this.to_date, this.filter_by_reference_date, this.from_reference_date, this.to_reference_date);
+		this.reset_datatable();
+		const request = this._voucherRequest;
 		const result = await frappe.call({
 			method: "advanced_bank_reconciliation.advanced_bank_reconciliation.doctype.advance_bank_reconciliation_tool.advance_bank_reconciliation_tool.get_linked_payments",
 			// method: "erpnext.accounts.doctype.bank_reconciliation_tool.bank_reconciliation_tool.get_linked_payments",
@@ -111,19 +91,12 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 				to_reference_date: this.to_reference_date,
 			},
 		});
-		let data = (result && result.message) || [];
-
-		if (data && data.length > 0) {
-			data = await this.apply_customer_group_filter(data);
-			this.vouchers = data;
-			console.log("Applied additional filters. Filtered length: ", data.length);
-			this.display_filtered_data(data)
-		} else {
-			const proposals_wrapper = this.dialog.fields_dict.payment_proposals.$wrapper;
-			proposals_wrapper.hide();
-			this.dialog.fields_dict.no_matching_vouchers.$wrapper.show();
-			this.dialog.show();
-		}
+		if (request !== this._voucherRequest) return;
+		const rows = result?.message || [];
+		const data = rows.length ? await this.apply_customer_group_filter(rows) : [];
+		if (request !== this._voucherRequest) return;
+		this.vouchers = data;
+		this.display_filtered_data(data);
 	}
 
 	async apply_customer_group_filter(data) {
@@ -232,7 +205,6 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 			proposals_wrapper.hide();
 			this.dialog.fields_dict.no_matching_vouchers.$wrapper.show();
 		}
-		this.dialog.show();
 	}
 
 	is_internal_transfer(row) {
@@ -241,17 +213,28 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 		return marker === true || marker === 1 || marker === "1";
 	}
 
+	bank_allocation(row) {
+		// Unpaid invoices use the direction of the payment that will be created.
+		const reverse = (row[1] === "Unpaid Sales Invoice" && this.bank_transaction.withdrawal > 0)
+			|| (row[1] === "Unpaid Purchase Invoice" && this.bank_transaction.deposit > 0);
+		return reverse ? -flt(row[3]) : flt(row[3]);
+	}
+
+	allocation_limit(selected) {
+		const previous = flt(this.bank_transaction.allocated_amount);
+		const remaining = flt(this.bank_transaction.unallocated_amount);
+		return selected > 0 ? remaining + Math.abs(previous) - previous : remaining;
+	}
+
 	compute_effective_allocations(rows) {
-		// Cap each row's allocation at the bank transaction's remaining
-		// unallocated amount (sign preserved), carrying the cap across rows
-		// so later selections only see what is left. Returns the per-row
-		// effective allocations plus the total so preview and submission
-		// use identical numbers.
+		// A receipt and its refund share one bank amount. Cap only the net
+		// excess so the order of the selected rows cannot drop the refund.
 		const selected_rows = rows || [];
 		const bt_unallocated = Math.abs(flt(this.bank_transaction.unallocated_amount || 0));
 		const has_internal_transfer = selected_rows.some((row) => this.is_internal_transfer(row));
 
-		let bt_remaining = bt_unallocated;
+		let positive_remaining = this.allocation_limit(1);
+		let negative_remaining = bt_unallocated;
 		let total = 0;
 		const effective = selected_rows.map(() => 0);
 		const ordinary_indexes = [];
@@ -261,30 +244,48 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 				transfer_indexes.push(index);
 			} else {
 				ordinary_indexes.push(index);
+				if (!has_internal_transfer && bt_unallocated) {
+					const raw = this.bank_allocation(row);
+					if (raw < 0) positive_remaining -= raw;
+					else negative_remaining += raw;
+				}
 			}
 		});
 
 		// Preserve the original order within each group and reserve ordinary
 		// selections first. Without transfers this is the original row order.
 		for (const index of [...ordinary_indexes, ...transfer_indexes]) {
-			const raw = flt(selected_rows[index][3]);
-			const sign = raw < 0 ? -1 : 1;
-			const magnitude = Math.min(Math.abs(raw), bt_remaining);
-			const allocation = sign * magnitude;
-			bt_remaining = Math.max(0, bt_remaining - magnitude);
-			effective[index] = allocation;
+			const raw = this.bank_allocation(selected_rows[index]);
+			const allocation = raw < 0
+				? -Math.min(-raw, negative_remaining)
+				: Math.min(raw, positive_remaining);
+			if (allocation < 0) negative_remaining += allocation;
+			else positive_remaining -= allocation;
+			// The payment creation API takes the invoice's signed outstanding amount.
+			effective[index] = flt(selected_rows[index][3]) < 0 ? -Math.abs(allocation) : Math.abs(allocation);
 			total += allocation;
 		}
 		const zero_effective_rows = has_internal_transfer ? selected_rows.filter(
 			(row, index) => flt(row[3]) && !effective[index]
 		) : [];
 
+		const previous = flt(this.bank_transaction.allocated_amount);
+		const allocated = previous + total;
+		const opposite = allocated < 0 && Math.abs(bt_unallocated + Math.abs(previous) - Math.abs(allocated)) < 1e-9;
+		const offset = opposite && (selected_rows.some((row, index) =>
+			effective[index] && this.bank_allocation(row) < 0 &&
+			["Payment Entry", "Journal Entry", "Unpaid Sales Invoice", "Unpaid Purchase Invoice"].includes(row[1])
+		) || this.bank_transaction.payment_entries?.some((row) =>
+			row.allocated_amount < 0 && ["Payment Entry", "Journal Entry"].includes(row.payment_document)
+		));
+
 		return {
 			effective,
 			total,
+			offset_error: offset ? __("A payment or journal offset cannot settle a bank transaction in the opposite direction.") : "",
 			has_internal_transfer,
 			has_negative_ordinary: has_internal_transfer && ordinary_indexes.some(
-				(index) => flt(selected_rows[index][3]) < 0,
+				(index) => flt(selected_rows[index][3]) < 0 || this.bank_allocation(selected_rows[index]) < 0,
 			),
 			zero_effective_rows,
 		};
@@ -317,28 +318,30 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 		let raw_total = 0;
 		let currency = "";
 		for (const x of transactions) {
-			raw_total += flt(x[3]);
+			raw_total += this.bank_allocation(x);
 			currency = x[9];
 		}
 		const allocation_result = this.compute_effective_allocations(transactions);
 		const { total: effective_total } = allocation_result;
 
-		this.dialog.set_value(
-			"allocated_amount",
-			effective_total + this.bank_transaction.allocated_amount,
-		);
+		const previous = flt(this.bank_transaction.allocated_amount);
+		const allocated = previous + effective_total;
+		this.dialog.set_value("allocated_amount", allocated);
 		this.dialog.set_value(
 			"unallocated_amount",
-			this.bank_transaction.unallocated_amount - effective_total,
+			flt(this.bank_transaction.unallocated_amount) + Math.abs(previous) - Math.abs(allocated),
 		);
 
 		const cap_note = Math.abs(raw_total - effective_total) > 0.005
 			? ` <small class="text-muted">(allocating ${format_currency(effective_total, currency)} after bank remaining cap)</small>`
 			: "";
-		const bt_unallocated = flt(this.bank_transaction.unallocated_amount);
+		const bt_unallocated = this.allocation_limit(effective_total);
 		const strict_warning = this.validate_selection
 			&& this.selection_exceeds_unallocated(effective_total, bt_unallocated)
 			? `<div class="text-center pb-2 text-danger"><small>Strict matching is enabled: allocations must equal ${format_currency(bt_unallocated, currency)}. Add or remove vouchers to match.</small></div>`
+			: "";
+		const offset_warning = allocation_result.offset_error
+			? `<div role="alert" class="text-center pb-2 text-danger"><small>${allocation_result.offset_error}</small></div>`
 			: "";
 		const transfer_warning = allocation_result.has_negative_ordinary
 			? `<div class="text-center pb-2 text-danger"><small>${__("Reconcile negative allocations separately from internal transfers.")}</small></div>`
@@ -350,6 +353,7 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 			<div class="text-center pb-2">
 				<h5 class="font-bold">Total (${transactions.length} selected): ${format_currency(raw_total, currency)}${cap_note}</h5>
 			</div>
+			${offset_warning}
 			${transfer_warning}
 			${omitted_warning}
 			${strict_warning}
@@ -451,6 +455,12 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 	}
 
 	reset_datatable() {
+		this._voucherRequest = (this._voucherRequest || 0) + 1;
+		this.vouchers = [];
+		if (this._checkRowTimeout) clearTimeout(this._checkRowTimeout);
+		this.dialog.fields_dict.payment_proposals.$wrapper.hide();
+		this.dialog.fields_dict.no_matching_vouchers.$wrapper.hide();
+		this.dialog.fields_dict.selected_transactions.$wrapper.hide();
 		if (this.datatable) {
 			this.datatable.rowmanager.checkMap = [];
 		}
@@ -555,6 +565,24 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 			size: "extra-large",
 			primary_action: (values) => this.reconciliation_dialog_primary_action(values),
 		});
+		// The DataTable stylesheet is only available after the modal is mounted.
+		me.dialog.on_page_show = () => {
+			this._dialogReady = true;
+			this.update_options();
+		};
+		me.dialog.onhide = () => {
+			this._dialogReady = false;
+			this.reset_datatable();
+		};
+	}
+
+	update_date_filter(fieldname) {
+		// Frappe also calls onchange without a DOM event when applying defaults.
+		if (!this.dialog) return;
+		const date = this.dialog.get_value(fieldname);
+		if (date === this[fieldname]) return;
+		this[fieldname] = date;
+		if (this.bank_transaction_name) this.update_options();
 	}
 
 	get_voucher_fields() {
@@ -588,20 +616,14 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 				label: "From Date",
 				fieldname: "from_date",
 				default: this.from_date,
-				onchange: (e) => {
-					this.from_date = frappe.datetime.user_to_str(e.target.value);
-					this.update_options()
-				},
+				onchange: () => this.update_date_filter("from_date"),
 			},
 			{
 				fieldtype: "Date",
 				label: "To Date",
 				fieldname: "to_date",
 				default: this.to_date,
-				onchange: (e) => {
-					this.to_date = frappe.datetime.user_to_str(e.target.value);
-					this.update_options()
-				},
+				onchange: () => this.update_date_filter("to_date"),
 			},
 			{
 				fieldtype: "Section Break",
@@ -901,6 +923,7 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 	}
 
 	update_options() {
+		if (!this._dialogReady) return;
 		let selected_attributes = this.get_selected_attributes();
 		this.get_linked_vouchers(selected_attributes);
 		this.show_selected_transactions([]);
@@ -919,6 +942,10 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 	}
 
 	match() {
+		if (!this.datatable || !this.vouchers?.length) {
+			frappe.msgprint(__("Please select at least one voucher to match"));
+			return;
+		}
 		var selected_map = this.datatable.rowmanager.checkMap;
 		let selectedRows = [];
 		selected_map.forEach((val, index) => {
@@ -948,6 +975,11 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 		const allocation_result = this.compute_effective_allocations(selectedRows);
 		const { effective, total: effective_total } = allocation_result;
 
+		if (allocation_result.offset_error) {
+			frappe.msgprint(allocation_result.offset_error);
+			return;
+		}
+
 		if (allocation_result.has_negative_ordinary) {
 			frappe.msgprint(
 				__("Reconcile negative allocations separately from internal transfers.")
@@ -964,9 +996,14 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 			return;
 		}
 
+		if (Math.abs(effective_total) < 1e-9) {
+			frappe.msgprint(__("The selected amounts cancel each other out."));
+			return;
+		}
+
 		// Strict match: mirror the backend pre-check so the user sees a
 		// clear in-dialog message instead of a server-side throw mid-submit.
-		const bt_unallocated = flt(this.bank_transaction.unallocated_amount);
+		const bt_unallocated = this.allocation_limit(effective_total);
 		if (this.validate_selection && this.selection_exceeds_unallocated(effective_total, bt_unallocated)) {
 			frappe.msgprint({
 				title: __("Allocation does not match Bank Transaction"),
@@ -1022,7 +1059,7 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 							// Synchronous completion - show success and refresh
 							frappe.show_alert({
 								message: response.message.message || __("Reconciliation completed successfully"),
-								indicator: "green"
+								indicator: response.message.failed ? "orange" : "green"
 							}, 10);
 
 							// Refresh the bank transaction data
@@ -1145,7 +1182,7 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 				if (data.success) {
 					frappe.show_alert({
 						message: data.message,
-						indicator: "green"
+						indicator: data.failed ? "orange" : "green"
 					}, 10);
 
 					// Refresh the data table
