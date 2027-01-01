@@ -7,6 +7,7 @@ from frappe.tests.utils import FrappeTestCase
 from frappe.utils import add_days, getdate, nowdate
 
 from ..advance_bank_reconciliation_tool import (
+    auto_reconcile_vouchers,
     reconcile_vouchers,
     start_auto_reconcile,
     validate_bank_transactions,
@@ -14,6 +15,7 @@ from ..advance_bank_reconciliation_tool import (
 from .fixtures import (
     TEST_BANK_GL_ACCOUNT,
     TEST_COMPANY,
+    TEST_COMPANY_2,
     create_test_bank_transaction,
     ensure_bank_account_for_company,
     setup_abr_test_data,
@@ -134,6 +136,45 @@ class TestBankAllocations(FrappeTestCase):
             self.match(statement, (opposite, -80))
         self.assertEqual(statement.reload().unallocated_amount, 80)
         self.assertFalse(opposite.reload().clearance_date)
+
+    def test_auto_match_applies_statement_and_reference_dates_independently(self):
+        today = nowdate()
+        yesterday = add_days(today, -1)
+        inside = create_test_bank_transaction(
+            self.bank, deposit=50, date=yesterday, reference_number="Selected statement"
+        )
+        outside = create_test_bank_transaction(
+            self.bank, deposit=50, date=today, reference_number="Other statement"
+        )
+        selected = self.journal(50, reference=inside.reference_number)
+        other = self.journal(50, reference=outside.reference_number)
+
+        auto_reconcile_vouchers(self.bank, yesterday, yesterday, 1, today, today, company=TEST_COMPANY)
+
+        self.assertEqual(inside.reload().status, "Reconciled")
+        self.assertEqual(inside.payment_entries[0].payment_entry, selected.name)
+        self.assertFalse(outside.reload().payment_entries)
+        self.assertFalse(other.reload().clearance_date)
+
+    def test_auto_match_rejects_stale_company_and_unbounded_reference_filter(self):
+        today = nowdate()
+        yesterday = add_days(today, -1)
+        statement = create_test_bank_transaction(self.bank, deposit=50, reference_number="Check filters")
+        self.journal(50, reference=statement.reference_number)
+        with self.assertRaises(frappe.PermissionError):
+            auto_reconcile_vouchers(self.bank, today, today, company=TEST_COMPANY_2)
+        for start, end, ref_start, ref_end in (
+            ("", "", today, today),
+            (today, "", today, today),
+            (today, yesterday, today, today),
+            (today, today, today, yesterday),
+            ("0000-00-00", today, today, today),
+            (today, today, "0000-00-00", today),
+        ):
+            with self.subTest(start=start, end=end, ref_start=ref_start, ref_end=ref_end):
+                with self.assertRaises(frappe.ValidationError):
+                    auto_reconcile_vouchers(self.bank, start, end, 1, ref_start, ref_end)
+        self.assertFalse(statement.reload().payment_entries)
 
     def test_auto_match_skips_reversed_and_transfer_offsets_then_matches_a_valid_group(self):
         reverse, transfer, valid = [

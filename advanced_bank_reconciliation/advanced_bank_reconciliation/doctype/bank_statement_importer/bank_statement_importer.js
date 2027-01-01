@@ -11,6 +11,7 @@ frappe.ui.form.on('Bank Statement Importer', {
 	},
 	refresh(frm) {
 		frm.disable_save();
+		frm._import_company = frm.doc.company;
 		frm.set_query("bank_account", function () {
 			return {
 				filters: {
@@ -23,25 +24,29 @@ frappe.ui.form.on('Bank Statement Importer', {
 			const target_bank_account = frappe.route_options.bank_account;
 			delete frappe.route_options.bank_account;
 			if (frm.doc.bank_account !== target_bank_account) {
+				const { company, bank_account } = frm.doc;
 				frappe.db.get_value("Bank Account", target_bank_account, "company", (r) => {
-					if (r && r.company) {
-						frm.set_value("company", r.company).then(() => {
-							frm.set_value("bank_account", target_bank_account);
-						});
-					} else {
-						frm.set_value("bank_account", target_bank_account);
-					}
+					if (frm.doc.company !== company || frm.doc.bank_account !== bank_account) return;
+					if (!r?.company) return frm.set_value("bank_account", "");
+					return frm.set_value({ company: r.company, bank_account: target_bank_account });
 				});
 			}
 		}
+	},
+	company(frm) {
+		if (frm.doc.company === frm._import_company) return;
+		frm._import_company = frm.doc.company;
+		return frm.doc.bank_account ? frm.set_value("bank_account", "") : frm.trigger("bank_account");
 	},
 	bank_account(frm) {
 		const wrapper = frm.get_field("last_transaction_html").$wrapper;
 		wrapper.empty();
 		frm.trigger("reset");
-		if (!frm.doc.bank_account || !frappe.model.can_read("Bank Transaction")) {
+		if (!frm.doc.bank_account) {
+			if (frm.doc.bank) return frm.set_value("bank", "");
 			return;
 		}
+		if (!frappe.model.can_read("Bank Transaction")) return;
 
 		const bank_account = frm.doc.bank_account;
 		frm.call({
@@ -370,9 +375,12 @@ frappe.ui.form.on('Bank Statement Importer', {
 			if (row[7] === 1) confirmed.push(index);
 		});
 		if (confirmed.length) {
+			const preview = tbl;
 			return frappe.confirm(
 				__("Import all rows, including {0} possible duplicates?", [confirmed.length]),
-				() => frm.events.publish_statement(frm, confirmed)
+				() => {
+					if (preview === tbl) return frm.events.publish_statement(frm, confirmed);
+				}
 			);
 		}
 		return frm.events.publish_statement(frm, []);
@@ -384,6 +392,7 @@ frappe.ui.form.on('Bank Statement Importer', {
 				data_import: tbl,
 				confirmed_duplicate_rows: confirmed,
 				importer_data: {
+					company: frm.doc.company,
 					bank_account: frm.doc.bank_account,
 					save_mapping_for_future_use: frm.doc.save_mapping_for_future_use,
 					date_select: frm.doc.date_select,

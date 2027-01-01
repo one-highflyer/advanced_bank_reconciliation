@@ -39,6 +39,20 @@ function render_modern_bank_rec_prompt(frm) {
 	$prompt.find("a").attr("href", get_modern_bank_rec_url(frm));
 }
 
+function can_reconcile(doc) {
+	const valid_range = (from, to) => from && to && from <= to;
+	if (!doc.bank_account) {
+		frappe.msgprint(__("Please select a bank account first"));
+	} else if (!valid_range(doc.bank_statement_from_date, doc.bank_statement_to_date)) {
+		frappe.msgprint(__("Select a valid bank statement date range."));
+	} else if (doc.filter_by_reference_date && !valid_range(doc.from_reference_date, doc.to_reference_date)) {
+		frappe.msgprint(__("Select a valid reference date range."));
+	} else {
+		return true;
+	}
+	return false;
+}
+
 frappe.ui.form.on("Advance Bank Reconciliation Tool", {
 	setup: function (frm) {
 		frm.set_query("bank_account", function () {
@@ -56,21 +70,22 @@ frappe.ui.form.on("Advance Bank Reconciliation Tool", {
 	},
 
 	onload: function (frm) {
+		frm._abr_company = frm.doc.company;
+		frm._abr_bank_account = frm.doc.bank_account;
 		// Set default filter dates
 		let today = frappe.datetime.get_today();
 		frm.doc.bank_statement_from_date = frappe.datetime.add_months(today, -1);
 		frm.doc.bank_statement_to_date = today;
+		frm.trigger("filter_by_reference_date");
 		frm.trigger("bank_account");
 		frm.trigger("setup_bulk_reconciliation_styles");
 	},
 
 	filter_by_reference_date: function (frm) {
+		// Reference dates filter vouchers independently of the statement period.
 		if (frm.doc.filter_by_reference_date) {
-			frm.set_value("bank_statement_from_date", "");
-			frm.set_value("bank_statement_to_date", "");
-		} else {
-			frm.set_value("from_reference_date", "");
-			frm.set_value("to_reference_date", "");
+			if (!frm.doc.from_reference_date) frm.set_value("from_reference_date", frm.doc.bank_statement_from_date);
+			if (!frm.doc.to_reference_date) frm.set_value("to_reference_date", frm.doc.bank_statement_to_date);
 		}
 	},
 
@@ -89,6 +104,7 @@ frappe.ui.form.on("Advance Bank Reconciliation Tool", {
 		});
 
 		frm.add_custom_button(__("Get Unreconciled Entries"), function () {
+			if (!can_reconcile(frm.doc)) return;
 			frm.trigger("make_reconciliation_tool");
 			frm.trigger("validate_bank_transactions");
 		});
@@ -113,13 +129,11 @@ frappe.ui.form.on("Advance Bank Reconciliation Tool", {
 		}, __("Reconcile"));
 
 		frm.add_custom_button(__("Auto Reconcile"), function () {
-			if (!frm.doc.bank_account) {
-				frappe.msgprint(__("Please select a bank account first"));
-				return;
-			}
+			if (!can_reconcile(frm.doc)) return;
 			frappe.call({
 				method: "advanced_bank_reconciliation.advanced_bank_reconciliation.doctype.advance_bank_reconciliation_tool.advance_bank_reconciliation_tool.auto_reconcile_vouchers",
 				args: {
+					company: frm.doc.company,
 					bank_account: frm.doc.bank_account,
 					from_date: frm.doc.bank_statement_from_date,
 					to_date: frm.doc.bank_statement_to_date,
@@ -138,10 +152,32 @@ frappe.ui.form.on("Advance Bank Reconciliation Tool", {
 		}, __("Validation"));
 	},
 
+	company(frm) {
+		if (frm._abr_company === frm.doc.company) return;
+		frm._abr_company = frm.doc.company;
+		return frm.set_value("bank_account", "");
+	},
+
 	bank_account: function (frm) {
+		const { bank_account } = frm.doc;
+		if (frm._abr_bank_account !== bank_account) {
+			frm._abr_bank_account = bank_account;
+			frm.bank_reconciliation_data_table_manager?.destroy();
+			frm.bank_reconciliation_data_table_manager = null;
+			frm.get_field("reconciliation_tool_cards").$wrapper.empty();
+			frm.get_field("no_bank_transactions").$wrapper.hide();
+			frm.get_field("no_reconciled_transactions").$wrapper.hide();
+			frm.cleared_balance = null;
+			frm.doc.account_currency = "";
+			frm.set_value("account_opening_balance", null);
+			frm.set_value("bank_statement_closing_balance", null);
+		}
 		render_modern_bank_rec_prompt(frm);
-		frappe.db.get_value("Bank Account", frm.doc.bank_account, "account", (r) => {
+		if (!bank_account) return;
+		frappe.db.get_value("Bank Account", bank_account, "account", (r) => {
+			if (frm.doc.bank_account !== bank_account || !r?.account) return;
 			frappe.db.get_value("Account", r.account, "account_currency", (r) => {
+				if (frm.doc.bank_account !== bank_account || !r) return;
 				frm.doc.account_currency = r.account_currency;
 				frm.trigger("render_chart");
 			});
@@ -163,12 +199,13 @@ frappe.ui.form.on("Advance Bank Reconciliation Tool", {
 	},
 
 	make_reconciliation_tool(frm) {
+		const { bank_account } = frm.doc;
 		frm.get_field("reconciliation_tool_cards").$wrapper.empty();
 		render_modern_bank_rec_prompt(frm);
-		if (frm.doc.bank_account && frm.doc.bank_statement_to_date) {
+		if (bank_account && frm.doc.bank_statement_to_date) {
 			frm.trigger("get_cleared_balance").then(() => {
 				if (
-					frm.doc.bank_account &&
+					frm.doc.bank_account === bank_account &&
 					frm.doc.bank_statement_from_date &&
 					frm.doc.bank_statement_to_date
 				) {
@@ -181,15 +218,13 @@ frappe.ui.form.on("Advance Bank Reconciliation Tool", {
 	},
 
 	get_account_opening_balance(frm) {
-		if (frm.doc.company && frm.doc.bank_account && frm.doc.bank_statement_from_date) {
+		const { bank_account, bank_statement_from_date: from_date, company } = frm.doc;
+		if (company && bank_account && from_date) {
 			frappe.call({
 				method: "erpnext.accounts.doctype.bank_reconciliation_tool.bank_reconciliation_tool.get_account_balance",
-				args: {
-					bank_account: frm.doc.bank_account,
-					till_date: frappe.datetime.add_days(frm.doc.bank_statement_from_date, -1),
-					company: frm.doc.company,
-				},
+				args: { bank_account, till_date: frappe.datetime.add_days(from_date, -1), company },
 				callback: (response) => {
+					if (bank_account !== frm.doc.bank_account || from_date !== frm.doc.bank_statement_from_date) return;
 					frm.set_value("account_opening_balance", response.message);
 				},
 			});
@@ -197,15 +232,13 @@ frappe.ui.form.on("Advance Bank Reconciliation Tool", {
 	},
 
 	get_cleared_balance(frm) {
-		if (frm.doc.company && frm.doc.bank_account && frm.doc.bank_statement_to_date) {
+		const { bank_account, bank_statement_to_date: till_date, company } = frm.doc;
+		if (company && bank_account && till_date) {
 			return frappe.call({
 				method: "erpnext.accounts.doctype.bank_reconciliation_tool.bank_reconciliation_tool.get_account_balance",
-				args: {
-					bank_account: frm.doc.bank_account,
-					till_date: frm.doc.bank_statement_to_date,
-					company: frm.doc.company,
-				},
+				args: { bank_account, till_date, company },
 				callback: (response) => {
+					if (bank_account !== frm.doc.bank_account || till_date !== frm.doc.bank_statement_to_date) return;
 					frm.cleared_balance = response.message;
 				},
 			});
@@ -312,6 +345,7 @@ frappe.ui.form.on("Advance Bank Reconciliation Tool", {
 	},
 
 	render_chart(frm) {
+		if (!frm.doc.bank_account || !nexwave.accounts.bank_reconciliation.NumberCardManager) return;
 		frm.cards_manager = new nexwave.accounts.bank_reconciliation.NumberCardManager({
 			$reconciliation_tool_cards: frm.get_field("reconciliation_tool_cards").$wrapper,
 			bank_statement_closing_balance: frm.doc.bank_statement_closing_balance,
@@ -322,6 +356,7 @@ frappe.ui.form.on("Advance Bank Reconciliation Tool", {
 
 	render(frm) {
 		if (frm.doc.bank_account) {
+			frm.bank_reconciliation_data_table_manager?.destroy();
 			frm.bank_reconciliation_data_table_manager =
 				new nexwave.accounts.bank_reconciliation.DataTableManager({
 					company: frm.doc.company,

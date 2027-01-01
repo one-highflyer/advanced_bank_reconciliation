@@ -9,6 +9,8 @@ from frappe.utils import nowdate
 
 from advanced_bank_reconciliation.api import statement_import
 from advanced_bank_reconciliation.advanced_bank_reconciliation.doctype.advance_bank_reconciliation_tool.tests.fixtures import (
+    TEST_COMPANY,
+    TEST_COMPANY_2,
     create_test_bank_transaction,
     setup_abr_test_data,
 )
@@ -183,6 +185,20 @@ class TestDeskStatementImport(FrappeTestCase):
         table = self.table([nowdate(), 50, "Bank deposit", "Deposit"])
         with self.assertRaises(frappe.ValidationError):
             publish_records(frappe.as_json(table), {"bank_account": "Changed account"})
+
+    def test_company_switch_cannot_preview_or_publish_the_previous_bank(self):
+        row = [nowdate(), 50, "Company switch", "Deposit"]
+        table = self.table(row)
+        mapping = dict(self.mapping, company=TEST_COMPANY_2)
+        with self.assertRaises(frappe.ValidationError):
+            build_table(mapping, self.headers, [row])
+        with self.assertRaises(frappe.ValidationError):
+            publish_records(frappe.as_json(table), mapping)
+        self.assertFalse(frappe.db.exists("Bank Transaction", {
+            "bank_account": self.account, "description": "Company switch",
+        }))
+        mapping["company"] = TEST_COMPANY
+        self.assertTrue(publish_records(frappe.as_json(table), mapping))
 
     def test_users_without_bank_transaction_access_cannot_read_or_import(self):
         row = [nowdate(), 50, "Deposit", "Sale"]
