@@ -22,6 +22,20 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Check Frappe Cloud compatibility metadata
+        shell: python
+        run: |
+          import tomllib
+
+          with open("pyproject.toml", "rb") as manifest:
+              bench = tomllib.load(manifest).get("tool", {}).get("bench", {})
+          dependencies = bench.get("frappe-dependencies", {})
+          expected = {"frappe": ">=15.0.0,<16.0.0", "erpnext": ">=15.56.0,<16.0.0"}
+          for app, constraint in expected.items():
+              if dependencies.get(app) != constraint:
+                  raise SystemExit(
+                      f'Expected {app} = "{constraint}" under [tool.bench.frappe-dependencies] in pyproject.toml'
+                  )
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "24"
