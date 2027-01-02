@@ -1396,6 +1396,7 @@ class TestBankRecPhaseFiveAPI(FrappeTestCase):
 
 		self.assertEqual(result["transaction"]["status"], "Unreconciled")
 		self.assertFalse(result["cancel_linked_documents"])
+		self.assertEqual(result["cancellation"], {"cancelled": 0, "shared": 0})
 		journal_entry = frappe.get_doc("Journal Entry", journal_entry_name)
 		self.assertEqual(journal_entry.docstatus, 1)
 		bank_transaction.reload()
@@ -1435,8 +1436,9 @@ class TestBankRecPhaseFiveAPI(FrappeTestCase):
 			],
 		)
 
-		unreconcile_transaction(first_transaction.name, cancel_linked_documents=True)
+		result = unreconcile_transaction(first_transaction.name, cancel_linked_documents=True)
 
+		self.assertEqual(result["cancellation"], {"cancelled": 0, "shared": 1})
 		journal_entry.reload()
 		first_transaction.reload()
 		second_transaction.reload()
@@ -1447,11 +1449,36 @@ class TestBankRecPhaseFiveAPI(FrappeTestCase):
 			any(row.payment_entry == journal_entry.name for row in second_transaction.payment_entries)
 		)
 
+		result = unreconcile_transaction(second_transaction.name, cancel_linked_documents=True)
+		self.assertEqual(result["cancellation"], {"cancelled": 1, "shared": 0})
+		journal_entry.reload()
+		self.assertEqual(journal_entry.docstatus, 2)
+
+	def test_unreconcile_reports_both_cancelled_and_shared_entries(self):
+		shared = self._submitted_bank_journal_entry(amount=100)
+		standalone = self._submitted_bank_journal_entry(amount=25)
+		other = create_test_bank_transaction(self.bank_account, withdrawal=60)
+		target = create_test_bank_transaction(self.bank_account, withdrawal=65)
+
+		def voucher(entry, amount):
+			return {"voucher_type": "Journal Entry", "voucher_name": entry.name, "amount": amount}
+
+		submit_match(other.name, [voucher(shared, 60)])
+		submit_match(target.name, [voucher(shared, 40), voucher(standalone, 25)])
+		result = unreconcile_transaction(target.name, cancel_linked_documents=True)
+
+		self.assertEqual(result["cancellation"], {"cancelled": 1, "shared": 1})
+		shared.reload()
+		standalone.reload()
+		self.assertEqual(shared.docstatus, 1)
+		self.assertEqual(standalone.docstatus, 2)
+
 	def test_unreconcile_can_cancel_linked_journal_entry(self):
 		bank_transaction, journal_entry_name = self._matched_journal_entry_fixture(amount=34)
 
-		unreconcile_transaction(bank_transaction.name, cancel_linked_documents=True)
+		result = unreconcile_transaction(bank_transaction.name, cancel_linked_documents=True)
 
+		self.assertEqual(result["cancellation"], {"cancelled": 1, "shared": 0})
 		journal_entry = frappe.get_doc("Journal Entry", journal_entry_name)
 		self.assertEqual(journal_entry.docstatus, 2)
 		bank_transaction.reload()

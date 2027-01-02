@@ -2,7 +2,7 @@ import frappe
 from frappe import _
 
 from advanced_bank_reconciliation.advanced_bank_reconciliation.doctype.advance_bank_reconciliation_tool.advance_bank_reconciliation_tool import (
-	unreconcile_bank_transaction,
+	_unreconcile_with_summary,
 )
 from advanced_bank_reconciliation.api.bank_rec import _get_filtered_transactions, _transaction_to_dto
 from advanced_bank_reconciliation.api.matching import as_bool, _linked_payment_dto, _lock_bank_transaction
@@ -46,7 +46,7 @@ def _unreconcile_transaction(bank_transaction_name, cancel_linked_documents=Fals
 	if not transaction.get("payment_entries"):
 		frappe.throw(_("This bank transaction has no linked payments to unreconcile."))
 
-	unreconcile_bank_transaction(
+	cancellation = _unreconcile_with_summary(
 		bank_transaction_name=transaction.name,
 		cancel_linked_documents=cancel_linked_documents,
 	)
@@ -56,4 +56,5 @@ def _unreconcile_transaction(bank_transaction_name, cancel_linked_documents=Fals
 		"transaction": _transaction_to_dto(transaction.as_dict(), status=transaction.status),
 		"linked_payments": _linked_payment_dto(transaction),
 		"cancel_linked_documents": cancel_linked_documents,
+		"cancellation": cancellation,
 	}

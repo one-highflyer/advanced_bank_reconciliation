@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import type { StatementSummary } from "@/types/bankRec";
-import { formatMoney } from "@/utils/format";
+import { formatMoney, formatStatementDifference } from "@/utils/format";
 import Banknote from "~icons/lucide/banknote";
 import Check from "~icons/lucide/check";
 import Landmark from "~icons/lucide/landmark";
@@ -15,25 +15,12 @@ const props = defineProps<{
   loading?: boolean;
 }>();
 
-const statementBalanceNumber = computed(() => {
-  if (props.statementBalance.trim() === "") {
-    return null;
-  }
-
-  const value = Number(props.statementBalance);
-  return Number.isFinite(value) ? value : null;
-});
-
-const difference = computed(() => {
-  if (!props.summary || statementBalanceNumber.value === null) {
-    return null;
-  }
-
-  return statementBalanceNumber.value - props.summary.cleared_balance;
-});
-
-const isBalanced = computed(
-  () => difference.value !== null && Math.abs(difference.value) < 0.005
+const difference = computed(() =>
+  formatStatementDifference(
+    props.statementBalance,
+    props.summary?.cleared_balance,
+    props.currency
+  )
 );
 
 const differenceClass = computed(() => {
@@ -41,7 +28,7 @@ const differenceClass = computed(() => {
     return "text-bank-muted";
   }
 
-  return isBalanced.value ? "text-bank-success" : "text-ink-red-4";
+  return difference.value.balanced ? "text-bank-success" : "text-ink-red-4";
 });
 </script>
 
@@ -101,12 +88,12 @@ const differenceClass = computed(() => {
         <template v-if="loading">...</template>
         <template v-else-if="difference === null">Set balance</template>
         <template v-else>
-          {{ formatMoney(difference, currency) }}
+          {{ difference.text }}
         </template>
       </div>
       <div v-if="!loading && difference !== null" class="mt-2">
         <span
-          v-if="isBalanced"
+          v-if="difference.balanced"
           class="inline-flex items-center gap-1 rounded-full bg-surface-green-2 px-2 py-0.5 text-xs font-semibold text-ink-green-3"
         >
           <Check class="h-3.5 w-3.5" />

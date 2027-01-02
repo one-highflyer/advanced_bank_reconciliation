@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, nextTick, onMounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import BankAccountFilters from "@/components/BankAccountFilters.vue";
 import EmptyState from "@/components/EmptyState.vue";
@@ -13,6 +13,7 @@ import { useBankRecStore } from "@/stores/bankRec";
 import type { BankTransaction, LinkedPayment } from "@/types/bankRec";
 import { deskRoute } from "@/utils/desk";
 import { formatDate, formatMoney, signedAmountClass } from "@/utils/format";
+import { unreconcileConfirmation, unreconcileResult } from "@/utils/unreconcileFeedback";
 import ExternalLink from "~icons/lucide/external-link";
 import RotateCcw from "~icons/lucide/rotate-ccw";
 
@@ -25,7 +26,9 @@ const selectedName = ref("");
 const loading = ref(false);
 const submittingName = ref("");
 const pageError = ref("");
+const resultMessage = ref("");
 const pendingUnreconcile = ref<boolean | null>(null);
+const confirmation = ref<HTMLDialogElement | null>(null);
 const loadRequestId = ref(0);
 
 const selectedRow = computed(() =>
@@ -33,11 +36,6 @@ const selectedRow = computed(() =>
 );
 const selectedLinkedPayments = computed(() =>
   selectedRow.value ? linkedPaymentsForRow(selectedRow.value) : []
-);
-const pendingUnreconcileMessage = computed(() =>
-  pendingUnreconcile.value
-    ? "Unreconcile this transaction and cancel linked Payment Entry or Journal Entry documents?"
-    : "Unreconcile this transaction and keep linked documents submitted?"
 );
 
 function linkedPaymentsForRow(row: BankTransaction): LinkedPayment[] {
@@ -90,6 +88,7 @@ async function replaceQuery() {
 }
 
 async function loadRows() {
+  resultMessage.value = "";
   if (!store.selectedBankAccount) {
     rows.value = [];
     selectedName.value = "";
@@ -148,38 +147,52 @@ async function updateFilter(
 }
 
 async function selectRow(name: string) {
+  resultMessage.value = "";
   selectedName.value = name;
   await replaceQuery();
 }
 
-function requestUnreconcile(cancelLinkedDocuments: boolean) {
-  if (!selectedRow.value) {
+async function requestUnreconcile(cancelLinkedDocuments: boolean) {
+  if (!selectedRow.value || loading.value || pendingUnreconcile.value !== null) {
     return;
   }
+  resultMessage.value = "";
   pendingUnreconcile.value = cancelLinkedDocuments;
+  await nextTick();
+  confirmation.value?.showModal();
+}
+
+function closeConfirmation() {
+  confirmation.value?.close();
+  pendingUnreconcile.value = null;
 }
 
 async function confirmUnreconcile() {
-  if (!selectedRow.value || pendingUnreconcile.value === null) {
+  if (!selectedRow.value || pendingUnreconcile.value === null || submittingName.value) {
     return;
   }
 
   const cancelLinkedDocuments = pendingUnreconcile.value;
-  submittingName.value = selectedRow.value.name;
+  const transactionName = selectedRow.value.name;
+  submittingName.value = transactionName;
   pageError.value = "";
   try {
-    await unreconcileTransaction({
-      bank_transaction_name: selectedRow.value.name,
+    const result = await unreconcileTransaction({
+      bank_transaction_name: transactionName,
       cancel_linked_documents: cancelLinkedDocuments,
     });
-    rows.value = rows.value.filter((row) => row.name !== selectedName.value);
+    closeConfirmation();
+    resultMessage.value = unreconcileResult(
+      cancelLinkedDocuments ? result.cancellation : undefined
+    );
+    rows.value = rows.value.filter((row) => row.name !== transactionName);
     selectedName.value = rows.value[0]?.name || "";
     await replaceQuery();
   } catch (error) {
+    closeConfirmation();
     pageError.value =
       error instanceof Error ? error.message : "Unable to unreconcile.";
   } finally {
-    pendingUnreconcile.value = null;
     submittingName.value = "";
   }
 }
@@ -210,6 +223,12 @@ onMounted(async () => {
     />
 
     <ErrorState v-if="pageError" :message="pageError" />
+    <p
+      role="status"
+      :class="resultMessage ? 'rounded-lg border border-bank-line bg-bank-accent-soft px-4 py-3 text-sm text-bank-ink' : 'sr-only'"
+    >
+      {{ resultMessage }}
+    </p>
 
     <div class="grid min-h-[620px] flex-1 gap-4 xl:min-h-0 xl:grid-cols-[minmax(620px,1fr)_460px]">
       <section class="flex min-h-0 flex-col overflow-hidden rounded-lg border border-bank-line bg-bank-panel shadow-sm">
@@ -417,12 +436,12 @@ onMounted(async () => {
       </section>
     </div>
 
-    <div
+    <dialog
       v-if="pendingUnreconcile !== null && selectedRow"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4"
-      role="dialog"
-      aria-modal="true"
+      ref="confirmation"
+      class="m-auto w-full max-w-md rounded-lg bg-transparent p-0 shadow-xl backdrop:bg-black/30"
       aria-labelledby="bank-rec-unreconcile-title"
+      @cancel.prevent="!submittingName && closeConfirmation()"
     >
       <section class="w-full max-w-md rounded-lg border border-bank-line bg-bank-panel shadow-xl">
         <div class="border-b border-bank-line px-4 py-3">
@@ -434,13 +453,13 @@ onMounted(async () => {
           </div>
         </div>
         <div class="px-4 py-4 text-sm text-bank-ink">
-          {{ pendingUnreconcileMessage }}
+          {{ unreconcileConfirmation(pendingUnreconcile) }}
         </div>
         <div class="flex justify-end gap-2 border-t border-bank-line bg-bank-muted-surface px-4 py-3">
           <Button
             variant="subtle"
             :disabled="Boolean(submittingName)"
-            @click="pendingUnreconcile = null"
+            @click="closeConfirmation"
           >
             Cancel
           </Button>
@@ -454,6 +473,6 @@ onMounted(async () => {
           </Button>
         </div>
       </section>
-    </div>
+    </dialog>
   </div>
 </template>

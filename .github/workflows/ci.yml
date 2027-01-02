@@ -40,8 +40,10 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
-      - name: Test Desk bank controls
-        run: node --test frontend_tests/desk_*.test.cjs
+      - name: Install locked Bank Rec dependencies
+        run: yarn --cwd bank_rec install --frozen-lockfile --ignore-scripts --non-interactive
+      - name: Test Desk and Bank Rec controls
+        run: node --test frontend_tests/*.test.*
       - run: npm ci --ignore-scripts --prefix .github/release-tools
       - run: npm test --prefix .github/release-tools
 
