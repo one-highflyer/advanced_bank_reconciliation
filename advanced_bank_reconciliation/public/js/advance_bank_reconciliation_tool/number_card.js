@@ -12,6 +12,10 @@ nexwave.accounts.bank_reconciliation.NumberCardManager = class NumberCardManager
 		this.$summary = $(`<div class="report-summary"></div>`)
 			.hide()
 			.appendTo(this.$reconciliation_tool_cards);
+		const precision = frappe.meta.get_field_precision(
+			{ fieldtype: "Currency", options: "currency" }, { currency: this.currency }
+		);
+		const difference = flt(this.bank_statement_closing_balance - this.cleared_balance, precision);
 		var chart_data = [
 			{
 				value: this.bank_statement_closing_balance,
@@ -26,7 +30,7 @@ nexwave.accounts.bank_reconciliation.NumberCardManager = class NumberCardManager
 				currency: this.currency,
 			},
 			{
-				value: this.bank_statement_closing_balance - this.cleared_balance,
+				value: difference,
 				label: __("Difference"),
 				datatype: "Currency",
 				currency: this.currency,
@@ -40,7 +44,7 @@ nexwave.accounts.bank_reconciliation.NumberCardManager = class NumberCardManager
 			number_card.$card.appendTo(this.$summary);
 		});
 		this.$cards[2].set_value_color(
-			this.bank_statement_closing_balance - this.cleared_balance == 0 ? "text-success" : "text-danger"
+			difference === 0 ? "text-success" : "text-danger"
 		);
 		this.$summary.css({ "border-bottom": "0px", "margin-left": "0px", "margin-right": "0px" });
 		this.$summary.show();

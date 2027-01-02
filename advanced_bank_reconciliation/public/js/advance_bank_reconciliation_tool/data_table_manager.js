@@ -420,30 +420,23 @@ nexwave.accounts.bank_reconciliation.DataTableManager = class DataTableManager {
 			freeze_message: __("Unreconciling..."),
 			callback: function () {
 				frappe.show_alert({ message: __("Bank transaction unreconciled"), indicator: "green" });
+				if (me.destroyed) return me.refresh_if_current();
 				me.make_dt();
 				me.make_reconciled_dt();
-				me.get_cleared_balance().then(() => {
-					me.cards_manager.$cards[1].set_value(format_currency(me.cleared_balance), me.currency);
-					me.cards_manager.$cards[2].set_value(
-						format_currency(me.bank_statement_closing_balance - me.cleared_balance),
-						me.currency
-					);
-					me.cards_manager.$cards[2].set_value_color(
-						me.bank_statement_closing_balance - me.cleared_balance == 0
-							? "text-success"
-							: "text-danger"
-					);
-				});
+				me.refresh_balance();
 			},
 		});
 	}
 
 	update_dt_cards(bank_transaction) {
-		const transaction_index = this.transaction_dt_map[bank_transaction.name];
+		if (this.destroyed) return this.refresh_if_current();
+		const transaction_index = this.transaction_dt_map?.[bank_transaction.name];
+		if (!Number.isInteger(transaction_index)) return;
 		if (bank_transaction.unallocated_amount > 0) {
 			this.transactions[transaction_index] = this.format_row(bank_transaction);
 		} else {
 			this.transactions.splice(transaction_index, 1);
+			delete this.transaction_dt_map[bank_transaction.name];
 			for (const [k, v] of Object.entries(this.transaction_dt_map)) {
 				if (v > transaction_index) this.transaction_dt_map[k] = v - 1;
 			}
@@ -455,36 +448,7 @@ nexwave.accounts.bank_reconciliation.DataTableManager = class DataTableManager {
 			this.$no_bank_transactions.show();
 		}
 
-		// this.make_dt();
-
-		// Recreate reconciled table
 		this.make_reconciled_dt();
-
-		this.get_cleared_balance().then(() => {
-			this.cards_manager.$cards[1].set_value(format_currency(this.cleared_balance), this.currency);
-			this.cards_manager.$cards[2].set_value(
-				format_currency(this.bank_statement_closing_balance - this.cleared_balance),
-				this.currency
-			);
-			this.cards_manager.$cards[2].set_value_color(
-				this.bank_statement_closing_balance - this.cleared_balance == 0
-					? "text-success"
-					: "text-danger"
-			);
-		});
-	}
-
-	get_cleared_balance() {
-		if (this.bank_account && this.bank_statement_to_date) {
-			return frappe.call({
-				method: "erpnext.accounts.doctype.bank_reconciliation_tool.bank_reconciliation_tool.get_account_balance",
-				args: {
-					bank_account: this.bank_account,
-					till_date: this.bank_statement_to_date,
-					company: this.company,
-				},
-				callback: (response) => (this.cleared_balance = response.message),
-			});
-		}
+		this.refresh_balance();
 	}
 };

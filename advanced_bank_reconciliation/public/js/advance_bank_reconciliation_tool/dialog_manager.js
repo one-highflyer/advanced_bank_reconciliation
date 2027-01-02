@@ -1040,54 +1040,93 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 			return;
 		}
 		
-		// Unified processing: always use background job (small or large)
 		this.processUnpaidInvoices(unpaidInvoices, regularVouchers);
 	}
-	
+
 	processUnpaidInvoices(unpaidInvoices, regularVouchers) {
+		const name = this.bank_transaction.name;
+		const refresh = this.update_dt_cards;
 		const startJob = () => {
+			this.pendingMatches ??= new Set();
+			if (this.pendingMatches.has(name)) {
+				frappe.msgprint(__("This bank transaction is being reconciled. Refresh the entries to check its status."));
+				return;
+			}
+			this.pendingMatches.add(name);
+
+			// A fast worker can finish before the HTTP response supplies its job ID.
+			let jobId, progressDialog, timeout;
+			const early = new Map();
+			const cleanup = () => {
+				clearTimeout(timeout);
+				this.pendingMatches.delete(name);
+				frappe.realtime.off("disconnect", unconfirmed);
+				frappe.realtime.off("bulk_reconciliation_complete", onComplete);
+			};
+			const finish = (data) => {
+				cleanup();
+				this.hideBulkProgressDialog(progressDialog);
+				if (!data) {
+					frappe.msgprint({
+						title: __("Reconciliation status unknown"),
+						message: __("The job may still be running. Refresh the entries before trying again."),
+						indicator: "orange"
+					});
+					return;
+				}
+				if (data.success === false) {
+					frappe.msgprint({
+						title: __("Bulk Reconciliation Failed"),
+						message: frappe.utils.escape_html(data.message || __("Reconciliation failed.")),
+						indicator: "red"
+					});
+					return;
+				}
+				frappe.show_alert({
+					message: data.message || __("Reconciliation completed successfully"),
+					indicator: data.failed ? "orange" : "green"
+				}, 10);
+				if (refresh) {
+					frappe.call({
+						method: "frappe.client.get",
+						args: { doctype: "Bank Transaction", name },
+						callback: (r) => {
+							if (r.message) refresh(r.message);
+						}
+					});
+				}
+			};
+			const unconfirmed = () => finish();
+			const onComplete = (data) => {
+				if (!jobId) early.set(data.job_id, data);
+				else if (data.job_id === jobId) finish(data);
+			};
+			frappe.realtime.on("bulk_reconciliation_complete", onComplete);
 			frappe.call({
 				method: "advanced_bank_reconciliation.advanced_bank_reconciliation.doctype.advance_bank_reconciliation_tool.advance_bank_reconciliation_tool.create_payment_entries_bulk",
-				args: {
-					bank_transaction_name: this.bank_transaction.name,
-					invoices: unpaidInvoices,
-					regular_vouchers: regularVouchers
-				},
-				callback: (response) => {
-					if (response.message) {
-						if (response.message.status === "completed") {
-							// Synchronous completion - show success and refresh
-							frappe.show_alert({
-								message: response.message.message || __("Reconciliation completed successfully"),
-								indicator: response.message.failed ? "orange" : "green"
-							}, 10);
-
-							// Refresh the bank transaction data
-							if (this.update_dt_cards) {
-								frappe.call({
-									method: "frappe.client.get",
-									args: {
-										doctype: "Bank Transaction",
-										name: response.message.bank_transaction || this.bank_transaction.name
-									},
-									callback: (r) => {
-										if (r.message) {
-											this.update_dt_cards(r.message);
-										}
-									}
-								});
-							}
-
-							this.dialog.hide();
-						} else if (response.message.status === "queued") {
-							// Asynchronous - show progress dialog
-							this.showBulkProgressDialog(response.message.job_id, response.message.total_invoices);
-							this.dialog.hide();
-						}
+				args: { bank_transaction_name: name, invoices: unpaidInvoices, regular_vouchers: regularVouchers },
+				btn: this.dialog.get_primary_btn(),
+				callback: ({ message }) => {
+					const current = this.bank_transaction_name === name;
+					if (message?.status === "completed") {
+						if (current) this.dialog.hide();
+						finish(message);
+					} else if (message?.status === "queued" && message.job_id) {
+						if (current) this.dialog.hide();
+						jobId = message.job_id;
+						if (early.has(jobId)) return finish(early.get(jobId));
+						early.clear();
+						const socket = frappe.realtime.socket;
+						if (!socket?.connected && !socket?.active) return unconfirmed();
+						frappe.realtime.on("disconnect", unconfirmed);
+						// Allow the full worker timeout for invoice batches.
+						timeout = setTimeout(unconfirmed, message.total_invoices ? 3600000 : 60000);
+						if (current) progressDialog = this.showBulkProgressDialog(jobId, message.total_invoices);
 					}
 				},
-				error: (error) => {
-					frappe.msgprint(__("Error starting reconciliation: {0}", [error.message || "Unknown error"]));
+				// Frappe handles some request errors without calling the error callback.
+				always: () => {
+					if (!jobId && this.pendingMatches.has(name)) finish();
 				},
 			});
 		};
@@ -1103,14 +1142,14 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 		}
 	}
 	
-	showBulkProgressDialog(jobId, totalInvoices) {
-		// Helper function to cleanup event subscriptions
-		const cleanupRealtimeEvents = () => {
-			frappe.realtime.off("bulk_reconciliation_progress");
-			frappe.realtime.off("bulk_reconciliation_complete");
-		};
+	hideBulkProgressDialog(dialog) {
+		if (!dialog?.is_visible) return;
+		// Bootstrap ignores hide() during the opening transition.
+		if (dialog.display) dialog.hide();
+		else dialog.$wrapper.one("shown.bs.modal", () => dialog.hide());
+	}
 
-		// Create progress dialog
+	showBulkProgressDialog(jobId, totalInvoices) {
 		const progressDialog = new frappe.ui.Dialog({
 			title: __("Bulk Reconciliation in Progress"),
 			indicator: "blue",
@@ -1118,15 +1157,20 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 			static: true,
 			primary_action_label: __("Run in Background"),
 			primary_action: () => {
-				progressDialog.hide();
+				this.hideBulkProgressDialog(progressDialog);
 				frappe.show_alert({
-					message: __("Bulk reconciliation is running in background. You will be notified when complete."),
+					message: __("Reconciliation is running in the background."),
 					indicator: "blue"
 				});
 			}
 		});
 
-		// Add progress HTML
+		if (!totalInvoices) {
+			progressDialog.$body.text(__("Reconciling the selected vouchers..."));
+			progressDialog.show();
+			return progressDialog;
+		}
+
 		progressDialog.$body.html(`
 			<div class="bulk-reconciliation-progress">
 				<p class="text-muted mb-3">
@@ -1150,15 +1194,7 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 			</div>
 		`);
 
-		// Cleanup event handlers when dialog is hidden/closed
-		progressDialog.$wrapper.on('hidden.bs.modal', () => {
-			cleanupRealtimeEvents();
-		});
-
-		progressDialog.show();
-
-		// Subscribe to progress updates
-		frappe.realtime.on("bulk_reconciliation_progress", (data) => {
+		const onProgress = (data) => {
 			if (data.job_id === jobId) {
 				// Update progress bar
 				const progressBar = progressDialog.$body.find(".progress-bar");
@@ -1172,49 +1208,15 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 				currentCount.text(data.current);
 				progressMessage.text(data.message);
 			}
+		};
+		frappe.realtime.on("bulk_reconciliation_progress", onProgress);
+		progressDialog.$wrapper.on("hidden.bs.modal", () => {
+			frappe.realtime.off("bulk_reconciliation_progress", onProgress);
 		});
-
-		// Subscribe to completion notification
-		frappe.realtime.on("bulk_reconciliation_complete", (data) => {
-			if (data.job_id === jobId) {
-				progressDialog.hide();
-
-				if (data.success) {
-					frappe.show_alert({
-						message: data.message,
-						indicator: data.failed ? "orange" : "green"
-					}, 10);
-
-					// Refresh the data table
-					if (this.update_dt_cards) {
-						// Reload the bank transaction
-						frappe.call({
-							method: "frappe.client.get",
-							args: {
-								doctype: "Bank Transaction",
-								name: data.bank_transaction
-							},
-							callback: (r) => {
-								if (r.message) {
-									this.update_dt_cards(r.message);
-								}
-							}
-						});
-					}
-				} else {
-					frappe.msgprint({
-						title: __("Bulk Reconciliation Failed"),
-						message: data.message,
-						indicator: "red"
-					});
-				}
-
-				// Cleanup is now handled by the hidden.bs.modal event
-				// which fires automatically when progressDialog.hide() is called above
-			}
-		});
+		progressDialog.show();
+		return progressDialog;
 	}
-	
+
 	// reconcileAllVouchers removed (handled by background job)
 	
 	// processRegularVouchers removed (handled by background job)

@@ -16,7 +16,7 @@ function openTool() {
     disable_save() {}, change_custom_button_type() {}, refresh_field() {},
     add_custom_button(name, action) { buttons[name] = action; },
     get_field(name) {
-      return fields[name] ??= { $wrapper: { empty() {}, hide() {} } };
+      return fields[name] ??= { $wrapper: { empty() {}, hide() {}, show() {} } };
     },
     set_value(key, value) {
       if (this.doc[key] === value) return Promise.resolve();
@@ -29,7 +29,7 @@ function openTool() {
   };
   const context = vm.createContext({
     frappe: {
-      provide() {}, require() {}, msgprint(message) { messages.push(message); },
+      provide() {}, require() {}, show_alert() {}, msgprint(message) { messages.push(message); },
       ui: { form: { on(name, events) { frm.events = events; } } },
       datetime: { get_today: () => "2026-06-30", add_months: () => "2026-05-30", add_days: () => "2026-05-29" },
       utils: { scroll_to() {} },
@@ -38,9 +38,16 @@ function openTool() {
     },
     document: { getElementById() { return true; } },
     __: (label) => label,
+    format_currency: (value) => value,
     nexwave: { accounts: { bank_reconciliation: {
       DialogManager: class { constructor(company, bank, ...dates) { this.dates = dates; } },
-      NumberCardManager: class {},
+      NumberCardManager: class {
+        constructor({ bank_statement_closing_balance: closing, cleared_balance: cleared }) {
+          this.$cards = [closing, cleared, closing - cleared].map((value) => ({
+            value, set_value(next) { this.value = next; }, set_value_color() {},
+          }));
+        }
+      },
     } } },
   });
   for (const source of [manager, tool + ".js"]) vm.runInContext(fs.readFileSync(source, "utf8"), context);
@@ -52,8 +59,79 @@ function openTool() {
   frm.events.onload(frm);
   frm.events.refresh(frm);
   const request = (name) => calls.find((call) => call.method.endsWith("." + name));
-  return { frm, doc: frm.doc, buttons, request, lookups, messages };
+  const latest = (name) => calls.findLast((call) => call.method.endsWith("." + name));
+  return { frm, doc: frm.doc, buttons, request, latest, lookups, messages };
 }
+
+test("undo and rematch update the visible balances after validation redraws the cards", async () => {
+  const { frm, doc, buttons, latest } = openTool();
+  const balances = () => frm.cards_manager.$cards.map((card) => card.value);
+  doc.bank_statement_closing_balance = 200;
+  await buttons["Get Unreconciled Entries"]();
+  const table = frm.bank_reconciliation_data_table_manager;
+  latest("validate_bank_transactions").callback({ message: { success: true } });
+  latest("get_account_balance").callback({ message: 200 });
+  await Promise.resolve();
+  assert.deepEqual(balances(), [200, 200, 0]);
+
+  for (const cancel of [false, true]) {
+    const previous = latest("get_account_balance");
+    table.do_unreconcile("Deposit", cancel);
+    const undo = latest("unreconcile_bank_transaction");
+    assert.equal(undo.args.cancel_linked_documents, Number(cancel));
+    undo.callback();
+    const afterUndo = latest("get_account_balance");
+    assert.notEqual(afterUndo, previous);
+    afterUndo.callback({ message: 150 });
+    await Promise.resolve();
+    assert.deepEqual(balances(), [200, 150, 50]);
+
+    table.format_data([{ name: "Deposit", unallocated_amount: 50 }]);
+    table.datatable = { refresh() {} };
+    table.update_dt_cards({ name: "Deposit", unallocated_amount: 0 });
+    assert.notEqual(latest("get_account_balance"), afterUndo);
+    latest("get_account_balance").callback({ message: 200 });
+    await Promise.resolve();
+    assert.deepEqual(balances(), [200, 200, 0]);
+  }
+});
+
+test("late balance responses cannot replace a newer undo or a different statement date", async () => {
+  const { frm, buttons, latest } = openTool();
+  await buttons["Get Unreconciled Entries"]();
+  latest("validate_bank_transactions").callback({ message: { success: true } });
+  const validation = latest("get_account_balance");
+  const table = frm.bank_reconciliation_data_table_manager;
+  table.do_unreconcile("Deposit", false);
+  latest("unreconcile_bank_transaction").callback();
+  latest("get_account_balance").callback({ message: 150 });
+  validation.callback({ message: 200 });
+  await Promise.resolve();
+  assert.equal(frm.cards_manager.$cards[1].value, 150);
+
+  await frm.trigger("get_cleared_balance");
+  const previous = latest("get_account_balance");
+  await frm.set_value("bank_statement_to_date", "2026-07-01");
+  previous.callback({ message: 200 });
+  assert.equal(frm.cards_manager.$cards[1].value, 150);
+});
+
+test("a late or repeated match cannot remove another row after a refresh", async () => {
+  const { frm, buttons } = openTool();
+  await buttons["Get Unreconciled Entries"]();
+  const table = frm.bank_reconciliation_data_table_manager;
+  let refreshes = 0;
+  table.datatable = { refresh() { refreshes++; }, destroy() {} };
+  table.format_data([{ name: "Deposit" }, { name: "Fee" }]);
+  table.update_dt_cards({ name: "Deposit", unallocated_amount: 0 });
+  table.update_dt_cards({ name: "Deposit", unallocated_amount: 0 });
+  table.update_dt_cards({ name: "Different deposit", unallocated_amount: 0 });
+  assert.equal(table.transactions.length, 1);
+  assert.equal(table.transactions[0][1], "Fee");
+  await frm.set_value("bank_account", "Bank B");
+  table.update_dt_cards({ name: "Fee", unallocated_amount: 0 });
+  assert.equal(refreshes, 1);
+});
 
 test("reference dates preserve the visible statement period for both tables and automatic matching", async () => {
   const { frm, doc, buttons, request } = openTool();
@@ -145,4 +223,40 @@ test("changing the bank drops pending balances and does not recreate the previou
   assert.equal(request("get_bank_transactions"), undefined);
   buttons["Auto Reconcile"]();
   assert.equal(request("auto_reconcile_vouchers").args.bank_account, "Bank B");
+});
+
+test("completion after a same-statement refresh reloads the current table but never another period", async () => {
+  const { frm, buttons, latest } = openTool();
+  await buttons["Get Unreconciled Entries"]();
+  const original = frm.bank_reconciliation_data_table_manager;
+  await buttons["Get Unreconciled Entries"]();
+  const prior = latest("get_account_balance");
+  original.update_dt_cards({ name: "Receipt", unallocated_amount: 0 });
+  await Promise.resolve();
+  const fresh = latest("get_account_balance");
+  assert.notEqual(fresh, prior);
+  await frm.set_value("bank_statement_to_date", "2026-07-01");
+  original.update_dt_cards({ name: "Receipt", unallocated_amount: 0 });
+  assert.equal(latest("get_account_balance"), fresh);
+});
+
+test("the difference indicator uses the currency precision shown on the card", () => {
+  const controls = {};
+  const summary = { hide() { return this; }, appendTo() { return this; }, css() {}, show() {} };
+  const context = vm.createContext({
+    frappe: { provide() {}, meta: { get_field_precision: (df, doc) => doc.currency === "BHD" ? 3 : 2 } },
+    $: () => summary, __: s => s, flt: (v, p) => Number(v.toFixed(p)),
+    nexwave: { accounts: { bank_reconciliation: controls } },
+  });
+  vm.runInContext(fs.readFileSync(path.join(path.dirname(manager), "number_card.js"), "utf8"), context);
+  context.nexwave.accounts.NumberCard = class {
+    constructor({value}) { this.value = value; this.$card = summary; }
+    set_value_color(color) { this.color = color; }
+  };
+  const difference = (currency, cleared) => new controls.NumberCardManager({
+    $reconciliation_tool_cards: { empty() {} }, currency,
+    bank_statement_closing_balance: 0.30, cleared_balance: cleared,
+  }).$cards[2];
+  assert.equal(difference("NZD", 0.1 + 0.2).color, "text-success");
+  assert.equal(difference("BHD", 0.299).color, "text-danger");
 });

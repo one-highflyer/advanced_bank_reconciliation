@@ -167,6 +167,7 @@ frappe.ui.form.on("Advance Bank Reconciliation Tool", {
 			frm.get_field("reconciliation_tool_cards").$wrapper.empty();
 			frm.get_field("no_bank_transactions").$wrapper.hide();
 			frm.get_field("no_reconciled_transactions").$wrapper.hide();
+			frm._abr_balance_request = null;
 			frm.cleared_balance = null;
 			frm.doc.account_currency = "";
 			frm.set_value("account_opening_balance", null);
@@ -199,17 +200,16 @@ frappe.ui.form.on("Advance Bank Reconciliation Tool", {
 	},
 
 	make_reconciliation_tool(frm) {
-		const { bank_account } = frm.doc;
+		const { bank_account, bank_statement_from_date, bank_statement_to_date } = frm.doc;
 		frm.get_field("reconciliation_tool_cards").$wrapper.empty();
 		render_modern_bank_rec_prompt(frm);
-		if (bank_account && frm.doc.bank_statement_to_date) {
+		if (bank_account && bank_statement_from_date && bank_statement_to_date) {
 			frm.trigger("get_cleared_balance").then(() => {
 				if (
 					frm.doc.bank_account === bank_account &&
-					frm.doc.bank_statement_from_date &&
-					frm.doc.bank_statement_to_date
+					frm.doc.bank_statement_from_date === bank_statement_from_date &&
+					frm.doc.bank_statement_to_date === bank_statement_to_date
 				) {
-					frm.trigger("render_chart");
 					frm.trigger("render");
 					frappe.utils.scroll_to(frm.get_field("reconciliation_tool_cards").$wrapper, true, 30);
 				}
@@ -234,12 +234,17 @@ frappe.ui.form.on("Advance Bank Reconciliation Tool", {
 	get_cleared_balance(frm) {
 		const { bank_account, bank_statement_to_date: till_date, company } = frm.doc;
 		if (company && bank_account && till_date) {
+			// A validation request can finish after a more recent match or undo.
+			const request = { bank_account, till_date, company };
+			frm._abr_balance_request = request;
 			return frappe.call({
 				method: "erpnext.accounts.doctype.bank_reconciliation_tool.bank_reconciliation_tool.get_account_balance",
-				args: { bank_account, till_date, company },
+				args: request,
 				callback: (response) => {
+					if (frm._abr_balance_request !== request) return;
 					if (bank_account !== frm.doc.bank_account || till_date !== frm.doc.bank_statement_to_date) return;
 					frm.cleared_balance = response.message;
+					frm.trigger("render_chart");
 				},
 			});
 		}
@@ -256,13 +261,7 @@ frappe.ui.form.on("Advance Bank Reconciliation Tool", {
 					company: frm.doc.company,
 					bank_account: frm.doc.bank_account,
 				},
-				callback: function (r) {
-					console.log("Bank transaction validation completed", r);
-					// Re-fetch the cleared balance and render cards
-					frm.trigger("get_cleared_balance").then(() => {
-						frm.trigger("render_chart");
-					});
-				},
+				callback: () => frm.trigger("get_cleared_balance"),
 			});
 		}
 	},
@@ -294,11 +293,7 @@ frappe.ui.form.on("Advance Bank Reconciliation Tool", {
 							});
 							
 							// Re-fetch the cleared balance and render cards after validation
-							setTimeout(() => {
-								frm.trigger("get_cleared_balance").then(() => {
-									frm.trigger("render_chart");
-								});
-							}, 2000); // Wait 2 seconds for background jobs to complete
+							setTimeout(() => frm.trigger("get_cleared_balance"), 2000);
 						} else {
 							frappe.msgprint({
 								title: __("Error"),
@@ -370,8 +365,15 @@ frappe.ui.form.on("Advance Bank Reconciliation Tool", {
 					filter_by_reference_date: frm.doc.filter_by_reference_date,
 					from_reference_date: frm.doc.from_reference_date,
 					to_reference_date: frm.doc.to_reference_date,
-					bank_statement_closing_balance: frm.doc.bank_statement_closing_balance,
-					cards_manager: frm.cards_manager,
+					refresh_balance: () => frm.trigger("get_cleared_balance"),
+					refresh_if_current() {
+						// A background match can finish after the user refreshed this statement.
+						if (
+							this.bank_account === frm.doc.bank_account &&
+							this.bank_statement_from_date === frm.doc.bank_statement_from_date &&
+							this.bank_statement_to_date === frm.doc.bank_statement_to_date
+						) return frm.trigger("make_reconciliation_tool");
+					},
 				});
 		}
 	},
