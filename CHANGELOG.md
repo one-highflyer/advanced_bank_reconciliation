@@ -1,3 +1,10 @@
+## [15.0.4](https://github.com/one-highflyer/advanced_bank_reconciliation/compare/v15.0.3...v15.0.4) (2027-01-02)
+
+
+### Bug Fixes
+
+* show accurate statement differences and explain shared voucher cancellations ([5ad5586](https://github.com/one-highflyer/advanced_bank_reconciliation/commit/5ad5586d05f7b2650f1af09062292253ee0d99e2))
+
 ## [15.0.3](https://github.com/one-highflyer/advanced_bank_reconciliation/compare/v15.0.2...v15.0.3) (2027-01-02)
 
 
