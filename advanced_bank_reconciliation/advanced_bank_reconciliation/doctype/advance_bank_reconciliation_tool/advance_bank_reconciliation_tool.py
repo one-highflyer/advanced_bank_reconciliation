@@ -907,6 +907,10 @@ def unreconcile_bank_transaction(bank_transaction_name, cancel_linked_documents=
 		bank_transaction_name: Name of the Bank Transaction to unreconcile
 		cancel_linked_documents: If True, cancel linked Payment Entries and Journal Entries
 	"""
+	_unreconcile_with_summary(bank_transaction_name, cancel_linked_documents)
+
+
+def _unreconcile_with_summary(bank_transaction_name, cancel_linked_documents):
 	cancel_linked_documents = cint(cancel_linked_documents)
 	transaction = assert_bank_transaction_access(bank_transaction_name, ptype="write")
 
@@ -924,8 +928,10 @@ def unreconcile_bank_transaction(bank_transaction_name, cancel_linked_documents=
 	transaction.remove_payment_entries()
 
 	# Then cancel documents that are no longer referenced by any other bank transaction
-	for doctype, docname in docs_to_cancel:
+	summary = {"cancelled": 0, "shared": 0}
+	for doctype, docname in dict.fromkeys(docs_to_cancel):
 		if _is_allocated_in_other_bank_transactions(doctype, docname):
+			summary["shared"] += 1
 			logger.info(
 				"Skipping cancellation of %s %s, still allocated to other bank transactions",
 				doctype,
@@ -935,12 +941,14 @@ def unreconcile_bank_transaction(bank_transaction_name, cancel_linked_documents=
 		doc = frappe.get_doc(doctype, docname)
 		if doc.docstatus == 1:
 			doc.cancel()
+			summary["cancelled"] += 1
 			logger.info(
 				"Cancelled %s %s during unreconciliation of %s",
 				doctype,
 				docname,
 				bank_transaction_name,
 			)
+	return summary
 
 
 def _is_allocated_in_other_bank_transactions(doctype, docname):

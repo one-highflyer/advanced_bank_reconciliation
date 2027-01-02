@@ -272,4 +272,5 @@ export interface UnreconcileResponse {
   transaction: BankTransaction;
   linked_payments: LinkedPayment[];
   cancel_linked_documents: boolean;
+  cancellation?: { cancelled: number; shared: number };
 }

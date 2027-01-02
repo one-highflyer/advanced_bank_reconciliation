@@ -71,6 +71,45 @@ export function formatMoney(
   return value.toLocaleString(undefined, decimals);
 }
 
+export function formatStatementDifference(
+  statementBalance: string,
+  clearedBalance: number | undefined,
+  currency?: string
+) {
+  const closingBalance = Number(statementBalance);
+  if (
+    !statementBalance.trim() ||
+    clearedBalance == null ||
+    !Number.isFinite(closingBalance) ||
+    !Number.isFinite(clearedBalance)
+  ) {
+    return null;
+  }
+
+  // Round each balance as displayed before subtracting, including half units.
+  let digits = 2;
+  if (currency) {
+    try {
+      digits = new Intl.NumberFormat(undefined, {
+        style: "currency",
+        currency,
+      }).resolvedOptions().maximumFractionDigits ?? 2;
+    } catch {
+      // Match the two-decimal fallback in formatMoney for non-standard codes.
+    }
+  }
+  const decimal = new Intl.NumberFormat("en-US", {
+    useGrouping: false,
+    maximumFractionDigits: digits,
+  });
+  const difference =
+    Number(decimal.format(closingBalance)) - Number(decimal.format(clearedBalance));
+  return {
+    balanced: difference === 0,
+    text: formatMoney(difference, currency),
+  };
+}
+
 export function signedAmountClass(amount?: number | null) {
   const value = Number(amount || 0);
   if (value > 0) {

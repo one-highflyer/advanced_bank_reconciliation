@@ -237,7 +237,15 @@ watch(
       />
 
       <template v-else>
+        <ErrorState
+          v-if="store.errors.summary"
+          title="Unable to load statement balances"
+          :message="store.errors.summary"
+          can-retry
+          @retry="store.loadSummary()"
+        />
         <StatementSummary
+          v-else
           :summary="store.summary"
           :statement-balance="store.statementBalance"
           :currency="store.activeCurrency"
