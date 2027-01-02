@@ -359,8 +359,8 @@ bench --site your-site run-tests --app advanced_bank_reconciliation --module tes
 
 ## Requirements
 
-- **Frappe Framework**: >= v15.0.0
-- **ERPNext**: >= v15.56.0 (required bank allocation APIs)
+- **Frappe Framework**: v15.x
+- **ERPNext**: v15.56.0 or later in the v15 series (required bank allocation APIs)
 - **Python**: >= 3.10
 - **Redis**: For background jobs and WebSocket
 - **SocketIO**: For real-time progress updates
@@ -379,4 +379,4 @@ GPL-3.0
 
 Developed by **HighFlyer** (https://highflyerglobal.com)
 
-For ERPNext v15+ with enhanced bank reconciliation capabilities.
+For ERPNext v15 with enhanced bank reconciliation capabilities.
