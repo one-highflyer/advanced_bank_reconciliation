@@ -47,7 +47,7 @@ function desk() {
       if (opts.method === "frappe.client.get") return opts.callback({ message: { name: opts.args.name } });
       requests.push({
         callback(response) { opts.callback(response); opts.always?.(); },
-        fail() { opts.always(); },
+        fail(response) { opts.always(response); },
       });
     },
   };
@@ -138,6 +138,17 @@ test("duplicate submits are blocked until the job or the request ends", () => {
   realtime.emit(complete, { job_id: "match", success: false, message: "Check <amount>" });
   submit();
   assert.equal(requests.length, 3);
+});
+
+test("server validation keeps its own error while an ambiguous response warns before retry", () => {
+  const { submit, requests, realtime, messages } = desk();
+  submit();
+  requests[0].fail({ exc_type: "ValidationError", _server_messages: '["Already reconciled"]' });
+  assert.equal(realtime.listenerCount(complete), 0);
+  assert.equal(messages.length, 0);
+  submit();
+  requests[1].fail();
+  assert.match(messages.at(-1).message, /may still be running/i);
 });
 
 test("a delayed response leaves the next transaction's dialog and callback alone", () => {

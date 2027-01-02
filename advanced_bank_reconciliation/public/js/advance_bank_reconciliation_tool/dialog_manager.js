@@ -1125,8 +1125,11 @@ nexwave.accounts.bank_reconciliation.DialogManager = class DialogManager {
 					}
 				},
 				// Frappe handles some request errors without calling the error callback.
-				always: () => {
-					if (!jobId && this.pendingMatches.has(name)) finish();
+				always: (response) => {
+					if (jobId || !this.pendingMatches.has(name)) return;
+					// Frappe already displays a server rejection. Only warn on an unknown outcome.
+					if (response?.exc_type && response._server_messages) return cleanup();
+					finish();
 				},
 			});
 		};

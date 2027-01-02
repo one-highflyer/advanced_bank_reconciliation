@@ -225,16 +225,22 @@ test("changing the bank drops pending balances and does not recreate the previou
   assert.equal(request("auto_reconcile_vouchers").args.bank_account, "Bank B");
 });
 
-test("completion after a same-statement refresh reloads the current table but never another period", async () => {
+test("background completion refreshes the same statement without disrupting the next Actions dialog", async () => {
   const { frm, buttons, latest } = openTool();
   await buttons["Get Unreconciled Entries"]();
   const original = frm.bank_reconciliation_data_table_manager;
   await buttons["Get Unreconciled Entries"]();
+  const current = frm.bank_reconciliation_data_table_manager;
+  current.dialog_manager.bank_transaction_name = "Fee";
   const prior = latest("get_account_balance");
+  const priorRows = latest("get_bank_transactions");
   original.update_dt_cards({ name: "Receipt", unallocated_amount: 0 });
   await Promise.resolve();
   const fresh = latest("get_account_balance");
   assert.notEqual(fresh, prior);
+  assert.notEqual(latest("get_bank_transactions"), priorRows);
+  assert.equal(current.dialog_manager.bank_transaction_name, "Fee");
+  assert.equal(frm.bank_reconciliation_data_table_manager, current);
   await frm.set_value("bank_statement_to_date", "2026-07-01");
   original.update_dt_cards({ name: "Receipt", unallocated_amount: 0 });
   assert.equal(latest("get_account_balance"), fresh);

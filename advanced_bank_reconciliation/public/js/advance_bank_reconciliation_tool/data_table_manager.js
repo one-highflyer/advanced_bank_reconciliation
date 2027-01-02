@@ -420,12 +420,17 @@ nexwave.accounts.bank_reconciliation.DataTableManager = class DataTableManager {
 			freeze_message: __("Unreconciling..."),
 			callback: function () {
 				frappe.show_alert({ message: __("Bank transaction unreconciled"), indicator: "green" });
-				if (me.destroyed) return me.refresh_if_current();
-				me.make_dt();
-				me.make_reconciled_dt();
-				me.refresh_balance();
+				me.reload_transactions();
 			},
 		});
+	}
+
+	reload_transactions() {
+		if (this.destroyed) return this.refresh_if_current();
+		// Keep the current Actions dialog and its filters when another match finishes.
+		this.make_dt();
+		this.make_reconciled_dt();
+		this.refresh_balance();
 	}
 
 	update_dt_cards(bank_transaction) {

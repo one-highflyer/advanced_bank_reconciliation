@@ -372,7 +372,7 @@ frappe.ui.form.on("Advance Bank Reconciliation Tool", {
 							this.bank_account === frm.doc.bank_account &&
 							this.bank_statement_from_date === frm.doc.bank_statement_from_date &&
 							this.bank_statement_to_date === frm.doc.bank_statement_to_date
-						) return frm.trigger("make_reconciliation_tool");
+						) frm.bank_reconciliation_data_table_manager?.reload_transactions();
 					},
 				});
 		}
