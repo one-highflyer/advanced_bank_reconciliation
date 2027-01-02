@@ -52,6 +52,11 @@ function openTool() {
   });
   for (const source of [manager, tool + ".js"]) vm.runInContext(fs.readFileSync(source, "utf8"), context);
   const controls = context.nexwave.accounts.bank_reconciliation;
+  // Exercise row loading while leaving DOM rendering to the browser tests.
+  for (const method of ["get_dt_columns", "get_datatable", "set_listeners",
+    "get_reconciled_dt_columns", "get_reconciled_datatable"]) {
+    controls.DataTableManager.prototype[method] = () => {};
+  }
   const stub = controls.DialogManager;
   vm.runInContext(fs.readFileSync(path.join(path.dirname(manager), "dialog_manager.js"), "utf8"), context);
   stub.prototype.show_dialog = controls.DialogManager.prototype.show_dialog;
@@ -86,7 +91,7 @@ test("undo and rematch update the visible balances after validation redraws the 
     await Promise.resolve();
     assert.deepEqual(balances(), [200, 150, 50]);
 
-    table.format_data([{ name: "Deposit", unallocated_amount: 50 }]);
+    latest("get_bank_transactions").callback({ message: [{ name: "Deposit", unallocated_amount: 50 }] });
     table.datatable = { refresh() {} };
     table.update_dt_cards({ name: "Deposit", unallocated_amount: 0 });
     assert.notEqual(latest("get_account_balance"), afterUndo);
@@ -117,12 +122,12 @@ test("late balance responses cannot replace a newer undo or a different statemen
 });
 
 test("a late or repeated match cannot remove another row after a refresh", async () => {
-  const { frm, buttons } = openTool();
+  const { frm, buttons, latest } = openTool();
   await buttons["Get Unreconciled Entries"]();
   const table = frm.bank_reconciliation_data_table_manager;
   let refreshes = 0;
   table.datatable = { refresh() { refreshes++; }, destroy() {} };
-  table.format_data([{ name: "Deposit" }, { name: "Fee" }]);
+  latest("get_bank_transactions").callback({ message: [{ name: "Deposit" }, { name: "Fee" }] });
   table.update_dt_cards({ name: "Deposit", unallocated_amount: 0 });
   table.update_dt_cards({ name: "Deposit", unallocated_amount: 0 });
   table.update_dt_cards({ name: "Different deposit", unallocated_amount: 0 });
@@ -244,6 +249,22 @@ test("background completion refreshes the same statement without disrupting the 
   await frm.set_value("bank_statement_to_date", "2026-07-01");
   original.update_dt_cards({ name: "Receipt", unallocated_amount: 0 });
   assert.equal(latest("get_account_balance"), fresh);
+});
+
+test("a slower statement load cannot undo the matched and unmatched lists after completion", async () => {
+  const { frm, buttons, latest } = openTool();
+  await buttons["Get Unreconciled Entries"]();
+  const table = frm.bank_reconciliation_data_table_manager;
+  const before = latest("get_bank_transactions");
+  const matchedBefore = latest("get_reconciled_bank_transactions");
+  const receipt = { name: "Receipt" };
+  table.update_dt_cards({ name: "Receipt", unallocated_amount: 0 });
+  latest("get_bank_transactions").callback({ message: [] });
+  latest("get_reconciled_bank_transactions").callback({ message: [receipt] });
+  before.callback({ message: [receipt] });
+  matchedBefore.callback({ message: [] });
+  assert.equal(table.transactions.length, 0);
+  assert.equal(table.reconciled_transactions.length, 1);
 });
 
 test("the difference indicator uses the currency precision shown on the card", () => {

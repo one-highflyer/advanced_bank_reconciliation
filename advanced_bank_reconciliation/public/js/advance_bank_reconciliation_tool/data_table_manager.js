@@ -24,17 +24,24 @@ nexwave.accounts.bank_reconciliation.DataTableManager = class DataTableManager {
 		this.reconciled_datatable?.destroy();
 	}
 
+	transaction_filters() {
+		return {
+			bank_account: this.bank_account,
+			from_date: this.bank_statement_from_date,
+			to_date: this.bank_statement_to_date,
+		};
+	}
+
 	make_dt() {
 		var me = this;
+		const request = this.transaction_filters();
+		this._unmatchedRequest = request;
 		frappe.call({
 			method: "advanced_bank_reconciliation.advanced_bank_reconciliation.doctype.advance_bank_reconciliation_tool.advance_bank_reconciliation_tool.get_bank_transactions",
-			args: {
-				bank_account: this.bank_account,
-				from_date: this.bank_statement_from_date,
-				to_date: this.bank_statement_to_date,
-			},
+			args: request,
 			callback: function (response) {
-				if (me.destroyed) return;
+				if (me.destroyed || me._unmatchedRequest !== request) return;
+				me._unmatchedRequest = null;
 				me.format_data(response.message);
 				me.get_dt_columns();
 				me.get_datatable();
@@ -45,15 +52,14 @@ nexwave.accounts.bank_reconciliation.DataTableManager = class DataTableManager {
 
 	make_reconciled_dt() {
 		var me = this;
+		const request = this.transaction_filters();
+		this._matchedRequest = request;
 		frappe.call({
 			method: "advanced_bank_reconciliation.advanced_bank_reconciliation.doctype.advance_bank_reconciliation_tool.advance_bank_reconciliation_tool.get_reconciled_bank_transactions",
-			args: {
-				bank_account: this.bank_account,
-				from_date: this.bank_statement_from_date,
-				to_date: this.bank_statement_to_date,
-			},
+			args: request,
 			callback: function (response) {
-				if (me.destroyed) return;
+				if (me.destroyed || me._matchedRequest !== request) return;
+				me._matchedRequest = null;
 				const transactions = response.message;
 
 				me.reconciled_transactions = [];
@@ -434,7 +440,7 @@ nexwave.accounts.bank_reconciliation.DataTableManager = class DataTableManager {
 	}
 
 	update_dt_cards(bank_transaction) {
-		if (this.destroyed) return this.refresh_if_current();
+		if (this.destroyed || this._unmatchedRequest) return this.reload_transactions();
 		const transaction_index = this.transaction_dt_map?.[bank_transaction.name];
 		if (!Number.isInteger(transaction_index)) return;
 		if (bank_transaction.unallocated_amount > 0) {
