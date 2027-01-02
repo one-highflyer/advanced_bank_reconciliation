@@ -1,3 +1,10 @@
+## [15.0.2](https://github.com/one-highflyer/advanced_bank_reconciliation/compare/v15.0.1...v15.0.2) (2027-01-02)
+
+
+### Bug Fixes
+
+* declare Frappe Cloud compatibility for the v15 series ([203257d](https://github.com/one-highflyer/advanced_bank_reconciliation/commit/203257dbeb244f1cd2f9d426164165b20aeeb0d5))
+
 ## [15.0.1](https://github.com/one-highflyer/advanced_bank_reconciliation/compare/v15.0.0...v15.0.1) (2027-01-01)
 
 
