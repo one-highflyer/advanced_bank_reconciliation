@@ -1,3 +1,12 @@
+## [15.0.3](https://github.com/one-highflyer/advanced_bank_reconciliation/compare/v15.0.2...v15.0.3) (2027-01-02)
+
+
+### Bug Fixes
+
+* ignore late transaction lists after background matches ([14d7142](https://github.com/one-highflyer/advanced_bank_reconciliation/commit/14d7142f7912bd7eb91215a6c4e8b34f431449d9))
+* keep the next match active and preserve validation messages ([ab8242e](https://github.com/one-highflyer/advanced_bank_reconciliation/commit/ab8242ef6116ca72c364b3dcc75cefad56932996))
+* refresh Desk balances and close completed reconciliation dialogs ([0ce7468](https://github.com/one-highflyer/advanced_bank_reconciliation/commit/0ce7468d4de0efacd4979f58c080f24d855deed9))
+
 ## [15.0.2](https://github.com/one-highflyer/advanced_bank_reconciliation/compare/v15.0.1...v15.0.2) (2027-01-02)
 
 
